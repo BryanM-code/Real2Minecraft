@@ -146,6 +146,9 @@ class Server:
         import urllib.request
         from huggingface_hub import hf_hub_download
         repo, weights, mmproj = SERVER_MODELS[name]
+        if not LLAMA_SERVER.exists():
+            raise FileNotFoundError(f"{LLAMA_SERVER} is missing: unzip llama.cpp's Windows CUDA build "
+                                    "into r2m_llama/ (README, Setup)")
         self.url = f"http://127.0.0.1:{port}"
         self.name = name
         # --image-min-tokens 1024: llama.cpp warns Qwen-VL models need it for boxes (a 1024 x 575
@@ -153,6 +156,7 @@ class Server:
         cmd = [str(LLAMA_SERVER), "-m", hf_hub_download(repo, weights), "--mmproj", hf_hub_download(repo, mmproj),
                "-ngl", "99", "-c", str(ctx), "--port", str(port), "-fa", "on", "--jinja", "-np", "1",
                "--image-min-tokens", "1024"]
+        (ROOT / "outputs").mkdir(exist_ok=True)
         self.log = open(ROOT / "outputs" / f"llama_server_{port}.log", "w", encoding="utf-8")
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
         atexit.register(self.close)

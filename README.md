@@ -1,63 +1,69 @@
 # Real2Minecraft
 
-Turns a photo of a building into a Minecraft build (a `.schem` file), on your own computer.
+Turn a photo of a building into a Minecraft build (a `.schem` file), on your own computer.
 
-A vision model looks at the photo and describes the building as a short list of parts: its
-wings, roofs, windows and doors, porches and towers, and the materials. Code then builds
-that description out of real Minecraft blocks. The result is clean by construction: straight
-walls, real roofs made of stairs and slabs, and windows where the photo has them.
+| Pagoda | Lighthouse | Barn |
+| :---: | :---: | :---: |
+| <img src="docs/images/pagoda-photo.jpg" alt="Photo of a red five-storey pagoda" width="180"> | <img src="docs/images/lighthouse-photo.jpg" alt="Photo of a lighthouse joined to a white house" width="252"> | <img src="docs/images/barn-photo.jpg" alt="Photo of a red barn" width="240"> |
+| <img src="docs/images/pagoda-build.png" alt="The Minecraft build made from the pagoda photo" width="180"> | <img src="docs/images/lighthouse-build.png" alt="The Minecraft build made from the lighthouse photo" width="252"> | <img src="docs/images/barn-build.png" alt="The Minecraft build made from the barn photo" width="240"> |
 
-## Run it
+<sub>Top: the photos. Bottom: the builds the program made from them, unedited. Photos via Wikimedia Commons: [the pagoda of Tōchō-ji, Fukuoka](https://commons.wikimedia.org/wiki/File:T%C5%8Dch%C5%8D-ji_Goj%C5%AB-no-t%C5%8D_2-4_Gokushomachi_Hakata-ku_Fukuoka_20230720.jpg) by Hirho, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0); [Point Cabrillo Lighthouse, California](https://commons.wikimedia.org/wiki/File:Point_Cabrillo_Lighthouse,_on_an_early_morning_in_February.jpg) by Frank Schulenburg, [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0); [a red barn](https://commons.wikimedia.org/wiki/File:Red_Barn_in_Spring.JPG) by Tungilik, [CC0](https://creativecommons.org/publicdomain/zero/1.0).</sub>
 
-From this folder, with the environments set up (see [Setup](#setup)):
+A vision model describes the building in the photo as a list of parts (wings, towers, roofs,
+windows, doors, porches, materials). Code builds those parts out of Minecraft blocks, and a
+checking loop compares the build with the photo and fixes what it can. Because builds are put
+together from parts, they come out clean: straight walls, roofs of stairs and slabs, and
+windows where the photo has them.
 
-```
-r2m_measure\Scripts\python -m blueprint.photo C:\path\to\house.jpg --out outputs\blueprint\house --model qwen3.8-27b
-```
+## Setup
 
-It takes about 6 minutes per photo. The results are in the `--out` folder:
-
-| File | What |
-| --- | --- |
-| `build.schem` | the build (Sponge schematic, Minecraft 1.21.11) |
-| `view_*.png` | previews from four sides |
-| `<name>/first.png`, `<name>/final.png` | the build seen from the photo's angle, before and after the corrections |
-| `blueprint.json` | the description it was built from |
-
-To paste it in the game with WorldEdit, copy `build.schem` (renamed) into
-`.minecraft\config\worldedit\schematics\`, then run `//schem load <name>` and `//paste`.
-
-Options: `--rounds 0` skips the corrections (faster); `--no-measure` skips measuring the photo
-(typical sizes are used instead); without `--model qwen3.8-27b` the smaller Qwen3.5-9B reads
-the photo.
-
-Give every photo its own `--out` folder: a step that already has a result in the folder is
-not run again. For a folder of photos (PowerShell):
+Windows, an NVIDIA GPU with 16 GB of memory, and Python 3.10. Two Python environments, both
+in this folder (git ignores them):
 
 ```
-Get-ChildItem C:\path\to\photos\*.jpg | ForEach-Object { r2m_measure\Scripts\python -m blueprint.photo $_.FullName --out "outputs\blueprint\$($_.BaseName)" --model qwen3.8-27b }
+py -3.10 -m venv r2m_vlm
+r2m_vlm\Scripts\python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+r2m_vlm\Scripts\python -m pip install -r requirements-vlm.txt
+
+py -3.10 -m venv r2m_measure
+r2m_measure\Scripts\python -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+r2m_measure\Scripts\python -m pip install -r requirements-measure.txt
 ```
 
-Photos that work best show the whole building, roof and ground included, with little in
-front of it. A corner view shows two walls; the sides the photo does not show are guessed.
+For the larger, better vision model (recommended), also unzip llama.cpp's Windows CUDA build
+into a folder named `r2m_llama` here (`requirements-vlm.txt` names the files). The models
+download by themselves the first time they are used.
 
-## How it works
+## Make a build
 
 ```
-photo -> read -> find the building -> measure -> compose -> build -> check and correct -> .schem
+r2m_measure\Scripts\python -m blueprint.photo C:\path\to\house.jpg --out outputs\house --model qwen3.8-27b
 ```
 
-| Step | Module | What it does |
-| --- | --- | --- |
-| Read | `describe.py`, `vision.py` | A local vision model (Qwen) says what kind of building it is (house, church, castle...), its style, and its parts: for each wing or tower its size, number of storeys and roof (one question at a time). It also boxes the main building and its windows and doors. |
-| Find the building | `segment.py` | A segmentation model (EoMT) picks out the main building's pixels, leaving out trees, cars and the sky. |
-| Measure | `measure.py` | MapAnything turns the photo into 3D points in metres. From the building's points come its width, depth and height, and where each window and door sits on its walls. |
-| Compose | `compose.py`, `facade.py`, `styles.py` | The reading and the measurements become a blueprint: each part's size, level and roof, the openings where the photo has them, materials by style. What the builder cannot do is listed as a "conflict". |
-| Build | `build.py`, `parts.py`, `spec.py`, `minecraft/` | The blueprint becomes blocks: walls, floors, roofs from the lowest up, then openings, porches, balconies, towers and the rest. `minecraft/` holds the block vocabulary and writes the `.schem`. |
-| Check and correct | `refine.py`, `score.py`, `edits.py`, `render.py` | The build is rendered from the photo's angle and compared with the photo: outline, proportions, roof line, windows, colours, and the vision model's own critique. Corrections are tried one at a time and kept only when they help. |
+About 6 minutes later the `--out` folder holds `build.schem` (the build, for Minecraft
+1.21.11), `view_*.png` (pictures of it from four sides), `<photo name>\final.png` (the build
+seen from the photo's angle; `first.png` is before the corrections) and `blueprint.json` (the
+description it was built from). To place it with WorldEdit, copy `build.schem` to
+`.minecraft\config\worldedit\schematics\`, then type `//schem load build` and `//paste`.
 
-`photo.py` runs all of it. Each step can also run on its own, over a folder of photos laid out
-as `<id>\photo.jpg`:
+- Without `--model qwen3.8-27b`, the smaller Qwen3.5-9B reads the photo, and llama.cpp isn't
+  needed.
+- `--rounds 0` skips the corrections (faster); `--no-measure` uses typical sizes instead of
+  measuring the photo.
+- Photos work best when they show the whole building, roof and ground included, with little
+  in front of it.
+- Give each photo its own `--out` folder: steps already done there are skipped.
+
+<details>
+<summary>A whole folder of photos, or one step at a time</summary>
+
+A folder of photos (PowerShell):
+
+```
+Get-ChildItem C:\path\to\photos\*.jpg | ForEach-Object { r2m_measure\Scripts\python -m blueprint.photo $_.FullName --out "outputs\$($_.BaseName)" --model qwen3.8-27b }
+```
+
+The steps one at a time, over a folder laid out as `<id>\photo.jpg`:
 
 ```
 r2m_vlm\Scripts\python -m blueprint.refine prepare PHOTOS --out DIR --model qwen3.8-27b    (read, find the building)
@@ -66,45 +72,77 @@ r2m_vlm\Scripts\python -m blueprint.refine run PHOTOS --out DIR --model qwen3.8-
 r2m_vlm\Scripts\python -m blueprint.refine summary --out DIR                              (scores over the run)
 ```
 
-## The blueprint format
+</details>
 
-A blueprint is a JSON file of about 200 values for a house. It can also be written by hand
-and built with `r2m_measure\Scripts\python -m blueprint house.json --out DIR --render`
-(`blueprint\examples\cottage.json` is one). The full reference is in `spec.py`.
+## How it works
 
-| Part | What |
-| --- | --- |
-| `materials` | which block each role uses: walls, trim, roof, windows, doors, columns... |
-| `masses` | the building's blocks: a box, round or octagonal tower, or an open frame of posts (a pavilion, a market hall), each with its storeys and roof (gable, hip, mansard, gambrel, dome, spire, pagoda, barrel...) |
-| `openings` | windows (plain, arched, pointed), doors, garage doors, arches, round windows, on a mass's side |
-| `features` | chimneys, porches, verandas, balconies, porticos, decks, steps, dormers, bay windows, towers' lanterns and more |
-| `site` | the ground, bushes and trees |
+```
+photo -> read -> find the building -> measure -> compose -> build -> check and correct -> .schem
+```
+
+1. **Read** (`describe.py`, `vision.py`): a local vision model (Qwen) names the kind of
+   building, its style and its parts (each part's size, storeys and roof), one question at a
+   time, and boxes the building, its windows and its doors.
+2. **Find the building** (`segment.py`): a segmentation model (EoMT) picks out the building's
+   pixels, leaving out trees, cars and sky.
+3. **Measure** (`measure.py`): MapAnything turns the photo into 3D points in metres, giving
+   the building's size and where each window and door sits.
+4. **Compose** (`compose.py`, `facade.py`, `styles.py`): all of that becomes a blueprint (parts,
+   roofs, openings, materials by style); anything the builder can't do is listed as a conflict.
+5. **Build** (`build.py`, `parts.py`, `minecraft/`): the blueprint becomes blocks and a
+   `.schem` file.
+6. **Check and correct** (`refine.py`, `score.py`, `edits.py`, `render.py`): the build is drawn
+   from the photo's angle and compared with the photo (outline, proportions, roof line,
+   windows, colours, and the vision model's opinion). Corrections are kept only when they help.
+
+The code is in `blueprint/`, and `photo.py` runs the whole chain.
+
+## Blueprints
+
+A blueprint is a JSON description of a building, about 200 values for a house: `materials`
+(the block for each role), `masses` (boxes, round or octagonal towers and open frames, each
+with storeys and a roof: gable, hip, mansard, gambrel, dome, spire, pagoda...), `openings`
+(windows, doors, arches), `features` (chimneys, porches, balconies, dormers, bay windows and
+more) and `site` (ground, bushes, trees). `blueprint/spec.py` is the full reference. You can
+write one by hand and build it:
+
+```
+r2m_measure\Scripts\python -m blueprint blueprint\examples\cottage.json --out outputs\cottage --render
+```
 
 ## How well it works
 
-On 50 photos of many kinds of buildings, labelled by hand: the vision model reads the roofs
-of 138 of the 157 labelled parts right, and the parts themselves (how many, which is tallest,
-where they stand) 161 times in 185.
+On 50 photos of all kinds of buildings, labelled by hand, the vision model reads the roofs of
+138 of 157 parts right, and the parts themselves (how many, which is tallest, where they stand)
+161 times in 185. On 84 new photos, every photo gave a build; the checking loop raised the
+average build-to-photo score from 0.48 to 0.54 and kept at least one correction on 61 of them.
 
-On 84 new photos, every photo gave a build. The correction loop raised the computer
-measures' score from 0.48 to 0.54 on average and kept at least one correction on 61 of them.
+## Limitations
 
-Known weak spots: gambrel roofs come out as plain gables; a row of attached houses becomes one
-house; jettied upper floors are not seen; a photo from below makes the render look up at the
-build from under the ground.
+- **One photo, one view.** The back, and any side the photo doesn't show, is guessed.
+- **Builds are made from a fixed set of parts:** boxes, round and octagonal towers, and a range
+  of roofs and features. Other shapes, like curved or wedge-shaped towers, become the nearest
+  parts, and carvings and ornament are left out.
+- **Tall and distant buildings are hard to size.** When the building is small in the photo or
+  seen steeply from below, its size can be far off: a skyscraper photographed from the street
+  comes out squat. Photos taken from below also make the previews look up at the build from
+  under the ground.
+- **Colours are close, not exact.** The vision model names each colour (red, white, grey...)
+  and the builder picks a block for that name.
+- **Floors are always spruce planks**, which show through the windows of glass towers as brown
+  stripes.
+- **Some things are misread:** gambrel roofs are sometimes read as plain gables and rows of
+  attached houses as one house, and jettied upper floors are missed.
 
-## Setup
+## What's next
 
-Windows, an NVIDIA GPU with 16 GB, Python 3.10. Two Python environments and llama.cpp, all in
-this folder and left out of git:
+The next work is on the building step:
 
-| Folder | What runs in it | How to make it |
-| --- | --- | --- |
-| `r2m_vlm` | reading the photo, segmentation, the check-and-correct loop | `requirements-vlm.txt` |
-| `r2m_measure` | MapAnything, building, writing `.schem` files, the whole chain, the tests | `requirements-measure.txt` |
-| `r2m_llama` | the larger vision model (Qwen3.8-27B) through llama.cpp | the Windows CUDA build of llama.cpp, unzipped here |
-
-The models download into the Hugging Face cache the first time they are used.
+- **More shapes and detail:** curved and angled walls, wedge-shaped towers, and finer
+  decoration on the walls.
+- **Materials that suit the building:** stone floors for towers and offices, and blocks
+  matched more closely to the photo's colours.
+- **Better sizes for tall and distant buildings**, so skyscrapers keep their height.
 
 ## Tests
 
@@ -112,7 +150,5 @@ The models download into the Hugging Face cache the first time they are used.
 r2m_measure\Scripts\python -m unittest discover -s tests
 ```
 
-## Data
-
-This repository holds code only. Photos, readings, builds and renders stay in `outputs\`,
-which git ignores.
+This repository holds code and docs, plus the example pictures above. Photos, builds and
+renders stay in `outputs\`, which git ignores.
