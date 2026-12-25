@@ -1,6 +1,6 @@
 """What the local vision model (`describe.load_model`) says about a photo beyond the form:
 where the main building is and which of its sides the photo shows (`locate`), its windows' and
-doors' boxes (`openings`), each part's roof (`roof_question`) and looks (`part_look`), the
+doors' boxes (`openings`), each part's roof (`roof_question`), the
 features it has (`checklist`), and answers about each of a build's parts for the code to
 compare with the build (`check`). Every question is about the photo alone, and every answer is
 parsed into fixed choices. Boxes come in the model's 0-1000 coordinates.
@@ -220,44 +220,7 @@ def roof_yes(vlm, photo, which: str, key: str) -> bool | None:
     return {"yes": True, "no": False}.get(got.pop()) if len(got) == 1 else None
 
 
-# --- what each part looks like, and which features the building has ----------------------------------
-
-PART_LOOK = """Look at the building in this photo: WHICH. Answer about this part of the building only, from what you see.
-Reply with JSON only:
-{"wall": {"material": "brick|stone|stucco|wood_siding|timber_frame|logs|concrete|metal|glass", "colour": "<its colour as
-  painted or built, a word or two; not how the shade or the sun changes it>"} (most of its wall, above the ground floor),
- "ground_floor": "same" or {"material": "<one of the same>", "colour": "<word>"} (only when the ground floor's wall is
-  clearly another material or colour than the wall above it),
- "roof_colour": "<a word or two>|not_visible",
- "trim_colour": "<the colour of its window frames, corner boards and edges>",
- "window_shape": "rect|arched|lancet|curtain" (most of its windows: square-topped, round-topped, pointed, or a glass wall),
- "window_height": "low|normal|tall" (tall: more than twice as high as wide),
- "windows_in": "singles|pairs|threes|bands" (standing alone, side by side in twos or threes, or in long strips),
- "columns": "none|thin|thick" (free-standing posts or columns in front of it)}"""
-LOOK_CHOICES = {"window_shape": ("rect", "arched", "lancet", "curtain"), "window_height": ("low", "normal", "tall"),
-                "windows_in": ("singles", "pairs", "threes", "bands"), "columns": ("none", "thin", "thick")}
-
-
-def part_look(vlm, photo, which: str) -> dict:
-    """What one part looks like (`PART_LOOK`): its wall and ground floor, colours, windows and columns;
-    an answer that is none of the choices is left out."""
-    from .materials import WALLS
-    js = parse_json(ask(*vlm, photo, PART_LOOK.replace("WHICH", which), 260)) or {}
-    out = {}
-    for key in ("wall", "ground_floor"):
-        v = js.get(key)
-        if isinstance(v, dict) and str(v.get("material") or "").lower() in WALLS:
-            out[key] = {"material": str(v["material"]).lower(), "colour": str(v.get("colour") or "").lower()}
-    for key in ("roof_colour", "trim_colour"):
-        v = str(js.get(key) or "").lower().strip()
-        if v and v not in ("not_visible", "not visible", "none", "n/a", "unknown"):
-            out[key] = v
-    for key, choices in LOOK_CHOICES.items():
-        v = str(js.get(key) or "").lower().strip()
-        if v in choices:
-            out[key] = v
-    return out
-
+# --- which features the building has -----------------------------------------------------------------
 
 CHECKLIST = """Look at the main building in this photo (ignore neighbouring buildings). For each thing below, say whether
 you can see it on this building. Say true only for what is plainly there.

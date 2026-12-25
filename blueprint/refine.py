@@ -5,11 +5,12 @@ A build has the photo's windows, doors and garage doors where the photo has them
 (`facade.place_openings`), what the drawing of its front shows (`front`), and lists what its form asked that it could not build
 ("conflicts"). It is drawn through the photo's own camera (`camera`) and measured against the
 photo (`score`): outline, proportions, roof line, each part's roof line, windows and doors,
-colours. The vision model is never shown a build: beside a render it describes the render, and
+colours, porches and shutters. The vision model is never shown a build: beside a render it describes the render, and
 it rates nearly every build 8 or 9 of 10. It is only asked about the photo.
 
 1. The fit (`fit_shape`): the camera and the building's height, depth and width, fitted
-   together to the photo's outline.
+   together to the photo's outline. Done for the building's parts as read and for its blocks as
+   outlined on the photo (`massing`); the one that matches the photo is kept.
 2. The photo-only check (`check_round`): the vision model answers questions about the photo
    alone for each of the build's parts (its roof, level, storeys, garage doors...), twice with
    the choices reversed, and the code compares the answers with the build.
@@ -23,7 +24,7 @@ Steps, from the repository's root (`measure` runs in between, in r2m_measure):
 
     r2m_vlm\\Scripts\\python -m blueprint.refine prepare PHOTOS --out DIR [--model qwen3.8-27b]   read, find the building
     r2m_vlm\\Scripts\\python -m blueprint.refine roofs PHOTOS --out DIR                          ask the roof questions again
-    r2m_vlm\\Scripts\\python -m blueprint.refine looks PHOTOS --out DIR                          ask what the parts look like again
+    r2m_vlm\\Scripts\\python -m blueprint.refine looks PHOTOS --out DIR                          ask which features it has again
     r2m_vlm\\Scripts\\python -m blueprint.refine draw PHOTOS --out DIR                           outline the front again
     r2m_vlm\\Scripts\\python -m blueprint.refine run PHOTOS --out DIR [--rounds 8] [--model qwen3.8-27b]
     r2m_vlm\\Scripts\\python -m blueprint.refine judge PHOTOS --out DIR                          first build against final
@@ -152,7 +153,22 @@ def prepare(path: Path, out: Path, vlm, seg, roof_view: str = ROOF_VIEW) -> dict
         add_looks(read, vlm, image, out / f"{stem}.read.json")
     if facts["ok"] and not (out / f"{stem}.drawing.json").is_file():
         add_drawing(stem, out, vlm)
+    if facts["ok"] and not (out / f"{stem}.outlines.json").is_file():
+        add_outlines(stem, out, vlm)
     return facts
+
+
+def add_outlines(stem: str, out: Path, vlm) -> dict:
+    """What the model outlines as the building's blocks and its porches (`massing.ask_outlines`), saved as
+    <stem>.outlines.json."""
+    from PIL import Image
+
+    from .massing import ask_outlines
+    t = time.time()
+    got = ask_outlines(vlm, Image.open(out / "_work" / stem / "photo.png").convert("RGB"))
+    got["seconds"] = round(time.time() - t, 1)
+    (out / f"{stem}.outlines.json").write_text(json.dumps(got, indent=1), encoding="utf-8")
+    return got
 
 
 def add_drawing(stem: str, out: Path, vlm) -> dict:
@@ -191,15 +207,10 @@ def look_names() -> dict:
 
 
 def add_looks(read: dict, vlm, image, path: Path) -> dict:
-    """What each part looks like (`vision.part_look`) and the features the photo shows
-    (`vision.checklist`), written into a reading as "looks" and saved."""
+    """The features the photo shows (`vision.checklist`), written into a reading as "looks" and saved."""
     from . import vision
     t = time.time()
-    parts = [p for p in ((read.get("form") or {}).get("parts") or []) if isinstance(p, dict)]
-    n = len(parts)
-    read["looks"] = {"parts": [vision.part_look(vlm, image, vision.part_words(n, k, str(p.get("part") or "wing").lower()))
-                               for k, p in enumerate(parts)],
-                     "features": vision.checklist(vlm, image, look_names())}
+    read["looks"] = {"features": vision.checklist(vlm, image, look_names())}
     read["seconds_looks"] = round(time.time() - t, 1)
     path.write_text(json.dumps(read, indent=1, ensure_ascii=False), encoding="utf-8")
     return read
@@ -314,6 +325,11 @@ def evaluate_bp(bp: dict, ctx: dict, state: dict | None = None, place: bool = Tr
         wx = max(m["x"] + m["w"] for m in boxes) - min(m["x"] for m in boxes)
         dz = max(m["z"] + m["d"] for m in boxes) - min(m["z"] for m in boxes)
         bf["plan"] = dz / max(wx, 1)
+    if bf is not None and pf is not None and pf.get("porches") is not None:
+        from .porches import seen
+        bf["porches"] = seen(bp, b, ctx["camera"])
+        front = [o for o in bp["openings"] if o["kind"] == "window" and o["side"] == "south"]
+        bf["shutters"] = sum(bool(o.get("shutters")) for o in front) / len(front) if front else None
     scores = score.compare(pf, bf) if bf is not None and pf is not None else {}
     return {"state": state, "bp": bp, "build": b, "key": key, "rgba": pic["rgba"] if pic else None, "scores": scores,
             "measured": scores["total"][0] if scores else None, "conflicts": conflicts,
@@ -337,6 +353,14 @@ def placed(bp: dict, ctx: dict) -> tuple:
     if ctx.get("items") and ctx.get("camera"):
         bp, more = front.draw_on(bp, ctx["items"], ctx["camera"], ctx.get("bays", True), ctx.get("walls"))
         notes = dict(notes, drawn=more)
+    if ctx.get("porches") is not None and ctx.get("camera"):
+        from . import porches
+        from .build import build
+        from .spec import load
+        bp = load(bp)
+        notes = dict(notes, porches=porches.put(bp, build(bp), ctx["porches"], ctx["camera"], ctx.get("has") or {},
+                                                 ctx.get("spans"), ctx.get("trim")))
+        bp = load(bp)
     return bp, notes
 
 
@@ -399,7 +423,7 @@ def context(stem: str, out: Path) -> tuple:
                                        score.boxes_mask(boxes, seg["mask"].shape))
     ctx = {"measure": measure, "colours": colours, "photo_facts": pf, "camera": camera.from_measure(side, measure), "size": 512,
            "openings3d": openings3d, "boxes": frame_boxes, "side": side if side in ("left", "right") else None, "garages": garages,
-           "items": None, "gables": False,
+           "items": None, "gables": False, "aspect": photo.width / photo.height,
            "bays": bool((((read or {}).get("looks") or {}).get("features") or {}).get("bay_windows", True))}
     form, looks = (read or {}).get("form") or {}, ((read or {}).get("looks") or {}).get("parts") or []
     ctx["walls"] = {f"p{k}": [w for w in (p.get("wall") or form.get("wall"), (looks[k] if k < len(looks) else {}).get("wall")) if w]
@@ -412,7 +436,42 @@ def context(stem: str, out: Path) -> tuple:
                         # outlined shutters count when a reading says the building has them
                         if i["kind"] != "shutter" or form.get("shutters") or features.get("shutters")]
         ctx["lofts"] = str((read or {}).get("kind")) == "barn"
+    outlines = _json(out / f"{stem}.outlines.json")
+    if outlines and facts.get("ok"):
+        from . import massing, porches
+        mask = np.array(Image.open(work / "mask.png")) > 127
+        clear = mask & ~(np.array(Image.open(work / "occluders.png")) > 127)
+        ctx["porches"] = porches.settle(outlines.get("porches"), facts["frame"], photo.size)
+        ctx["trim"] = form.get("trim_colour")
+        ctx["has"] = ((read or {}).get("looks") or {}).get("features") or {}
+        ctx["blocks"] = massing.settle(outlines.get("blocks"), mask)
+        if pf is not None and (ctx["porches"] or ctx["has"].get("porch") is False and ctx["has"].get("veranda") is False
+                               and ctx["has"].get("portico") is False):
+            pf["porches"] = [i["box"] for i in ctx["porches"]]
+        drawn, windows = [i for i in ctx.get("items") or [] if i["kind"] == "shutter"], len((pf or {}).get("openings", {}) and
+                                                                                         pf["openings"]["window"] or [])
+        if pf is not None and windows and drawing:
+            pf["shutters"] = min(1.0, len(drawn) / (2.0 * windows))
+        x0, y0, x1, y1 = facts["frame"]
+        for b in ctx["blocks"]:                        # its front wall in the building's frame
+            b["at"] = [(b["span"][0] * photo.width - x0) / (x1 - x0), (b["wall"][1] * photo.height - y0) / (y1 - y0),
+                       (b["span"][1] * photo.width - x0) / (x1 - x0), (b["wall"][3] * photo.height - y0) / (y1 - y0)]
+        ctx["exact"] = massing.colours(np.array(photo), clear, ctx["blocks"], score.boxes_mask(boxes, mask.shape))
     return ctx, photo, read
+
+
+def as_outlined(state: dict, ctx: dict) -> tuple:
+    """(state, ctx) with the building's parts as its blocks are outlined on the photo (`massing`), each with
+    its own colours; (None, None) when there are no outlines to use."""
+    from . import massing
+    form = massing.outlined(state["form"], ctx.get("blocks") or [], ctx["aspect"])
+    if form is None:
+        return None, None
+    walls = ctx.get("walls") or {}
+    return dict(state, form=form), dict(
+        ctx, colours=ctx["exact"], spans=[b["at"] for b in ctx["blocks"]],
+        walls={f"p{k}": [dict(w, lab=(ctx["exact"]["parts"].get(k) or {}).get("wall")) for w in walls[f"p{p['from']}"]]
+               for k, p in enumerate(form["parts"]) if walls.get(f"p{p['from']}")})
 
 
 def has_garages(form: dict) -> bool:
@@ -505,6 +564,7 @@ def own_gain(edit: dict, before: dict, after: dict) -> float:
 DRAWN = {"gables": ("gable",), "porches": ("porch_roof", "post", "railing"), "walls": ("wall",),
          "details": ("shutter", "bay", "dormer", "chimney")}
 POOR = {"gables": 0.015, "porches": 0.025, "walls": 0.015, "details": 0.015}    # (the score hardly sees a porch)
+STANDING = 0.08          # the same for the porches and balconies outlined on their own (`porches`)
 
 # the heights and depths the fit tries, times the reading's
 FIT_STEPS = (0.62, 0.72, 0.85, 0.93, 1.08, 1.18, 1.38, 1.6)
@@ -603,6 +663,14 @@ def without_poor(cur: dict, ctx: dict, log=print) -> dict:
                 cur = res
                 continue
         ctx["items"] = items
+    if ctx.get("porches"):
+        got, ctx["porches"] = ctx["porches"], None
+        res = evaluate(cur["state"], ctx)
+        if res["scores"] and res["measured"] > cur["measured"] + STANDING:
+            log(f"  outlined porches and balconies left out: {res['measured'] - cur['measured']:+.3f} without them")
+            ctx.setdefault("left_out", []).append("standing")
+            return res
+        ctx["porches"] = got
     return cur
 
 
@@ -625,10 +693,24 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str
     from .spec import BlueprintError
     t0 = time.time()
     ctx, photo, read = context(stem, out)
-    cur = evaluate(E.initial(read), ctx)
-    cur, fitted = fit_shape(cur, ctx, log)
-    cur = without_poor(with_gables(cur, ctx, log), ctx, log)
-    first = evaluate(E.initial(read), ctx)             # through the same camera, to compare
+    start, start2, ctx2 = E.initial(read), *as_outlined(E.initial(read), ctx)
+
+    def fitted_build(state, ctx):
+        cur, fitted = fit_shape(evaluate(state, ctx), ctx, log)
+        return without_poor(with_gables(cur, ctx, log), ctx, log), fitted
+    cur, fitted = fitted_build(start, ctx)
+    shape = "read"
+    if start2 is not None:                             # its parts as read, or as outlined: what fits the photo
+        try:
+            cur2, fitted2 = fitted_build(start2, ctx2)
+        except (BlueprintError, ValueError, KeyError, TypeError, IndexError) as ex:
+            log(f"  the outlined blocks cannot be built: {ex}")
+        else:
+            log(f"  as read {cur['measured']:.3f}, as outlined {cur2['measured']:.3f}")
+            more = len(start2["form"]["parts"]) > len(start["form"].get("parts") or [])
+            if cur2["measured"] >= cur["measured"] + (0.01 if more else 0.0):      # (more parts fit any outline better)
+                cur, fitted, ctx, start, shape = cur2, fitted2, ctx2, start2, "outlined"
+    first = evaluate(start, ctx)                       # through the same camera, to compare
     hist, no_effect, limits, invalid, kept = [], [], [], [], []
     if vlm is not None and check != "off":
         cur, entry = check_round(cur, ctx, vlm, photo, log, check)
@@ -689,7 +771,7 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str
             write_schem(res["build"]["shape"], res["build"]["material"], d / f"{tag}.schem")
         except ImportError:                            # no nbtlib here (r2m_vlm): `python -m blueprint` writes it
             pass
-    rec = {"id": stem, "camera": ctx["camera"], "fit": fitted, "measured": ctx["measure"] is not None,
+    rec = {"id": stem, "camera": ctx["camera"], "fit": fitted, "shape": shape, "measured": ctx["measure"] is not None,
            "photo_measures": ctx["photo_facts"] is not None,
            "first": {"measured": _scores(first)}, "final": {"measured": _scores(cur), "state": cur["state"]},
            "outlines_left_out": ctx.get("left_out") or [], "kept": kept, "rounds": hist, "conflicts": {"first": first.get("conflicts") or [],
@@ -810,6 +892,7 @@ def main(argv=None) -> int:
                 print(f"{stem}: {r['seconds_looks']} s", flush=True)
             elif args.stage == "draw":
                 r = add_drawing(stem, out, vlm)
+                r["seconds"] += add_outlines(stem, out, vlm)["seconds"]
                 print(f"{stem}: {r['seconds']} s, {dict(Counter(i['kind'] for i in r['items']))}", flush=True)
             elif args.stage == "prepare":
                 f = prepare(p, out, vlm, seg, args.roof_view)

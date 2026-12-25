@@ -27,7 +27,7 @@ from __future__ import annotations
 import copy
 import math
 
-from .materials import BASES, DOMES, DOORS, ROOFS, TRIMS, WALLS, block_lab, match, word_lab
+from .materials import BASES, DOMES, DOORS, SHUTTERS, ROOFS, TRIMS, WALLS, block_lab, match, word_lab
 from .spec import PITCHES, material_index, shape_ok
 from .styles import KINDS, STYLES
 
@@ -138,7 +138,7 @@ def _wall_material(form: dict) -> str:
     return str(wall.get("material") or "").lower()
 
 
-def _wall_block(wall: dict, seen, default: str) -> str:
+def _wall_block(wall: dict, seen, default: str, exact: bool = False) -> str:
     """The block for a wall a reading describes ({"material", "colour"}) and the photo shows
     (`seen`, L*a*b*): of the blocks its material comes in (painted ones when it names none)."""
     material, colour = str(wall.get("material") or "").lower(), str(wall.get("colour") or "").lower()
@@ -154,7 +154,7 @@ def _wall_block(wall: dict, seen, default: str) -> str:
         return "glass"
     if material == "brick" and "red" in colour.split():
         colour = "red brick"
-    return match(WALLS.get(material, WALLS["stucco"]), colour, seen, default if material not in WALLS else None)
+    return match(WALLS.get(material, WALLS["stucco"]), colour, seen, default if material not in WALLS else None, exact)
 
 
 def palette(form: dict, style: str, overrides: dict | None = None, colours: dict | None = None,
@@ -170,7 +170,7 @@ def palette(form: dict, style: str, overrides: dict | None = None, colours: dict
     if st.get("base"):
         mats["wall_base"] = st["base"]
     wall = form.get("wall") if isinstance(form.get("wall"), dict) else {}
-    mats["wall"] = _wall_block(wall, seen.get("wall"), mats["wall"])
+    mats["wall"] = _wall_block(wall, seen.get("wall"), mats["wall"], bool(seen.get("exact")))
     if "glass" in mats["wall"]:                       # a glass building's panes are its colour
         mats["window"] = mats["wall"]
     base = form.get("base") if isinstance(form.get("base"), dict) else {}
@@ -179,7 +179,7 @@ def palette(form: dict, style: str, overrides: dict | None = None, colours: dict
     if form.get("trim_colour"):
         mats["trim"] = match(TRIMS, form.get("trim_colour"), None, mats["trim"])
     if form.get("roof_colour"):
-        mats["roof"] = match(ROOFS, form.get("roof_colour"), seen.get("roof"), mats["roof"])
+        mats["roof"] = match(ROOFS, form.get("roof_colour"), seen.get("roof"), mats["roof"], bool(seen.get("exact")))
     if form.get("door_colour"):
         mats["door"] = match(DOORS, form.get("door_colour"), None, mats["door"])
     # a sign stands out against its wall: dark on a light one, light on a dark one
@@ -198,7 +198,7 @@ def palette(form: dict, style: str, overrides: dict | None = None, colours: dict
         mats[role] = mats["trim"] if shape_ok(need, mats["trim"]) else match(
             having, form.get("trim_colour"), None if form.get("trim_colour") else block_lab(mats["trim"]))
     if form.get("shutter_colour"):
-        mats["shutter"] = match(DOORS, form.get("shutter_colour"), None, mats["shutter"])
+        mats["shutter"] = match(SHUTTERS, form.get("shutter_colour"), None, mats["shutter"])
     if not shape_ok("fence", mats["railing"]):
         mats["railing"] = "dark_oak_planks"
     return mats
@@ -553,7 +553,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         if _wall_material(form if not isinstance(p.get("wall"), dict) else p) not in CORNER_BOARDS:
             mass["corner_trim"] = False
         if not row or len(own_houses) == len(parts):       # a row's houses each their own, where they were read
-            _own_materials(mass, p, mats0, ((colours or {}).get("parts") or {}).get(i) or {}, floors)
+            _own_materials(mass, p, mats0, ((colours or {}).get("parts") or {}).get(i) or {}, floors,
+                       bool((colours or {}).get("exact")))
         if form.get("curved_front") and i == main_i and shape == "box" and not row:
             if roof_kind == "flat" and w >= 7 and d >= 7:
                 mass.update(shape="bowed", bow=max(2, min(round(w * 0.22), d // 3)))
@@ -1191,14 +1192,14 @@ LOWER_WALL_STEP = 7.0
 WINDOW_TALL = {"low": 0.7, "normal": 1.7, "tall": 3.0}
 
 
-def _own_materials(mass: dict, p: dict, mats: dict, seen: dict, floors: list) -> None:
+def _own_materials(mass: dict, p: dict, mats: dict, seen: dict, floors: list, exact: bool = False) -> None:
     """A part's own walls and roof where its reading says they are not the building's: its wall
     ("wall"), a different ground floor ("lower_wall", up to the first floor) and its roof's
     colour ("roof_colour"), each matched to the photo's pixels of that part."""
     own = {}
     wall = p.get("wall") if isinstance(p.get("wall"), dict) else None
     if wall:
-        own["wall"] = _wall_block(wall, seen.get("wall"), mats["wall"])
+        own["wall"] = _wall_block(wall, seen.get("wall"), mats["wall"], exact)
     lower = p.get("lower_wall") if isinstance(p.get("lower_wall"), dict) else None
     if lower and str(lower.get("material") or "none").lower() != "none":
         block = _wall_block(lower, seen.get("lower"), mats["wall"])
@@ -1208,7 +1209,7 @@ def _own_materials(mass: dict, p: dict, mats: dict, seen: dict, floors: list) ->
         if block != own.get("wall", mats["wall"]) and rows < mass["walls"]:
             mass["lower_wall"] = {"rows": rows, "block": block}
     if p.get("roof_colour"):
-        own["roof"] = match(ROOFS, p["roof_colour"], seen.get("roof"), mats["roof"])
+        own["roof"] = match(ROOFS, p["roof_colour"], seen.get("roof"), mats["roof"], exact)
         if own["roof"] != mats["roof"] and mats["roof_edge"] == mats["roof"]:
             own["roof_edge"] = own["roof"]
     if p.get("roof_colour") or seen.get("roof"):           # a tower's own dome or lantern cap

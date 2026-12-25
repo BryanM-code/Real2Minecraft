@@ -66,8 +66,8 @@ def has_feature(form: dict, name: str) -> bool:
 
 
 def with_looks(form: dict, looks: dict | None) -> dict:
-    """A form with what the photo's own questions say about each part (`vision.part_look`). The
-    form's wall, roof and trim stay the building's (its main wall was right on 89 of the 92 labelled
+    """A form with what the photo's own questions say about its features, and about each part where a
+    reading has that. The form's wall, roof and trim stay the building's (its main wall was right on 89 of the 92 labelled
     photos, the part questions' on 86); another part's, or a ground floor's, are kept on that part
     where they are said to differ from the main block's. The checklist's features are switched on
     and off (`LOOK_ON`, `LOOK_OFF`)."""

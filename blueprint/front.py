@@ -220,6 +220,9 @@ def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
         first = next((f for f in sorted(m["floors"]) if f > 2), rows)
         main = whole if whole and whole["mass"] is m else max(mine, key=lambda i: size(i, first if first < rows else 0, rows))
         read = [r for r in words.get(m["id"]) or [] if isinstance(r, dict) and r.get("material") == main.get("material")]
+        own = next((r["lab"] for r in read if r.get("lab")), None)
+        if own and main.get("lab") and own[0] > main["lab"][0] and math.dist(own[1:], main["lab"][1:]) < 10:
+            main["lab"] = own                          # the part's plain wall, its windows left out
         if read and main.get("lab"):                   # its readings agree on what it is: its shade from its own pixels
             wall = _block([*read, main], main, white, wall)
             if whole and main is not whole and whole["mass"]["id"] in walls and _one(main, whole):
@@ -358,8 +361,7 @@ def _porches(bp: dict, roofs: list, posts: list, railing: bool, notes: list) -> 
 
 def _shutters(bp: dict, items: list, drawn: list) -> None:
     """Shutters on the front windows drawn with them, and on no others, in the colour drawn."""
-    from .compose import DOORS
-    from .materials import match
+    from .materials import SHUTTERS, match
     if not any(i["kind"] == "shutter" for i in items):
         return
     before = [(o, o.get("shutters")) for o in bp["openings"] if o["kind"] == "window" and o["side"] == "south"]
@@ -394,9 +396,9 @@ def _shutters(bp: dict, items: list, drawn: list) -> None:
         words = [i["colour"] for i in seen if i.get("colour")]
         labs = [i["lab"] for i in seen if i.get("lab")]
         word, lab = max(set(words), key=words.count) if words else None, np.median(np.array(labs), 0) if labs else None
-        if word is None and lab[0] < 32 and math.hypot(*lab[1:]) < 16:
+        if lab is not None and (word is None and lab[0] < 32 and math.hypot(*lab[1:]) < 16 or lab[0] < 27):
             word = "black"                             # dark ones look bluish under the sky
-        bp["materials"]["shutter"] = match(DOORS, word, None if lab is None or word == "black" else tuple(lab))
+        bp["materials"]["shutter"] = match(SHUTTERS, word, None if lab is None or word == "black" else tuple(lab))
 
 
 def _bays(bp: dict, drawn: list) -> None:

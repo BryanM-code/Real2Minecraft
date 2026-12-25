@@ -82,11 +82,12 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
 
 1. **Read** (`describe.py`, `vision.py`): a local vision model (Qwen) names the kind of
    building, its style and its parts (each part's size, storeys and roof), one question at a
-   time; says what each part looks like (its wall, ground floor, roof and trim, its windows and
-   columns) and which features the building has; and boxes the building, its windows and doors.
+   time; says which features the building has; and boxes the building, its windows and doors.
    Then it traces the front (`drawing.py`): walls of one material, gables, porch roofs, posts,
    shutters, chimneys, and the drive, path, hedges and fences on the ground. Code drops outlines
    that cannot be true, looks for spots whose colour is off, and asks about those close up.
+   Last it outlines the building's blocks with their roofs (`massing.py`), and each porch and
+   balcony with what holds it up (`porches.py`).
 2. **Find the building** (`segment.py`): a segmentation model (EoMT) picks out the building's
    pixels, leaving out trees, cars and sky.
 3. **Measure** (`measure.py`): MapAnything turns the photo into 3D points in metres, giving
@@ -98,12 +99,13 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
 5. **Build** (`build.py`, `parts.py`, `minecraft/`): the blueprint becomes blocks and a
    `.schem` file.
 6. **Check and correct** (`refine.py`, `camera.py`, `score.py`, `edits.py`): the photo's camera
-   and the building's height, depth and width are fitted together to the photo's outline, and each
+   and the building's height, depth and width are fitted together to the photo's outline, for its
+   parts as read and for its blocks as outlined; the better match is kept. Each
    window and door goes on the wall its box covers seen through that camera. So does what was
    traced (`front.py`): patches of brick or stone, porches, set-back entries, shutters, extra
    gables. A kind of outline the build matches the photo clearly better without is left out. The
    build is drawn through that camera and compared with the photo (outline,
-   proportions, roof line, windows, colours), and the vision model answers questions about the
+   proportions, roof line, windows, colours, porches, shutters), and the vision model answers questions about the
    photo that the code checks the build against. A correction is kept only when it helps the
    measures it should change. The vision model never grades a build: shown one, it likes nearly
    all of them. Last, the ground the photo shows is laid round the build.
@@ -128,8 +130,8 @@ r2m_measure\Scripts\python -m blueprint blueprint\examples\cottage.json --out ou
 On 50 photos of all kinds of buildings, labelled by hand, the vision model reads the roofs of
 138 of 157 parts right, and the parts themselves (how many, which is tallest, where they stand)
 161 times in 185. Its main wall material is right on 89 of 92 photos. All 134 test photos give a
-build. Their average build-to-photo score is 0.58 (1 would be a perfect match). The score
-hardly sees colours, porches or shutters, so compare the pictures too. Windows, proportions and outlines
+build. Their average build-to-photo score is 0.56 (1 would be a perfect match). The score
+counts porches and shutters only where they were outlined, so compare the pictures too. Windows, proportions and outlines
 come closest; ornament and unusual shapes are the weakest.
 
 ## Limitations

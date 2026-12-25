@@ -29,6 +29,46 @@ def _spread(n: int, lo: int, hi: int) -> list:
     return sorted({round(lo + (hi - lo) * i / (n - 1)) for i in range(n)})
 
 
+def _held(cv: Canvas, m: dict, side: str, us: list, o: int, j0: int, top: int, support: str, mats: dict, owner, can) -> None:
+    """What holds up a porch, a gallery or a balcony whose underside is at row `top`: at the places
+    `us` along the wall, `o` blocks out, from row `j0`. `support`: thin "posts" (fences), square "pillars",
+    round "columns" (a foot and a spreading head), "arches" (pillars with rounded shoulders between
+    them), or "brackets" against the wall."""
+    if support == "brackets":
+        for t in us:
+            cv.put(local(m, side, t, top - 1, 1), "stairs_top_" + BACK[side], mats["column"], owner, can)
+        return
+    if support == "posts":
+        for t in us:
+            for j in range(j0, top):
+                cv.put(local(m, side, t, j, o), "fence", mats["railing"], owner, can)
+        return
+    for t in us:
+        for j in range(j0, top):
+            cv.put(local(m, side, t, j, o), "full", mats["column"], owner, can)
+    if top - j0 < 3 or support == "pillars":
+        return
+    for a, b in zip(us, us[1:]):                       # the head's spread, or the arch's curve, in each gap
+        gap = b - a - 1
+        if gap < 2:
+            continue
+        cv.put(local(m, side, a + 1, top - 1, o), "stairs_top_" + LEFT[side], mats["column"], owner, can)
+        cv.put(local(m, side, b - 1, top - 1, o), "stairs_top_" + RIGHT[side], mats["column"], owner, can)
+        if support == "arches":
+            for t in range(a + 2, b - 1):
+                cv.put(local(m, side, t, top - 1, o), "slab_top", mats["column"], owner, can)
+            if gap >= 6 and top - j0 >= 5:             # a wide one is deeper at its springing
+                cv.put(local(m, side, a + 1, top - 1, o), "full", mats["column"], owner)
+                cv.put(local(m, side, b - 1, top - 1, o), "full", mats["column"], owner)
+                cv.put(local(m, side, a + 1, top - 2, o), "stairs_top_" + LEFT[side], mats["column"], owner, can)
+                cv.put(local(m, side, b - 1, top - 2, o), "stairs_top_" + RIGHT[side], mats["column"], owner, can)
+
+
+def _rail(f: dict, mats: dict) -> tuple:
+    """(shape, material) of a feature's railing: a fence, a solid parapet, or none."""
+    return {"solid": ("full", mats["column"]), "none": (None, None)}.get(f.get("rail"), ("fence", mats["railing"]))
+
+
 # --- roofs ------------------------------------------------------------------------------
 
 def flat_roof(cv: Canvas, m: dict, mats: dict, ok) -> None:
@@ -305,13 +345,17 @@ def porch(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor, wrapping: boo
     posts = set(range(u, u + w, 3)) | {u + w - 1}
     if f["posts"] is not None:
         posts, post, shape = set(f["posts"]), mats["column"], "full"
+    if f.get("support"):
+        posts = set() if f["support"] == "none" else posts
+        _held(cv, m, side, sorted(posts), D, 1 if f["deck"] else 0, H, f["support"], mats, owner, can)
+    railing, rail = _rail(f, mats)
     middle = {u + w // 2 - 1, u + w // 2} if not wrapping else set()
     for t in range(u, u + w):
         if t in posts:
-            for j in range(1 if f["deck"] else 0, H):
+            for j in range(1 if f["deck"] else 0, H) if not f.get("support") else ():
                 cv.put(local(m, side, t, j, D), shape, post, owner, can)
-        elif f["railing"] and t not in middle:
-            cv.put(local(m, side, t, 1, D), "fence", mats["railing"], owner, can)
+        elif f["railing"] and railing and t not in middle:
+            cv.put(local(m, side, t, 1, D), railing, rail, owner, can)
     for t in middle if f["deck"] else ():
         cv.put(local(m, side, t, 0, D + 1), "stairs_" + BACK[side], mats["wall_base"], owner, can)
     for t in range(u - 1, u + w + 1):
@@ -335,16 +379,20 @@ def veranda(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     owner = ("porch", m["id"])
     can = lambda c: c is None or c[2][0] in ("site", "plant", "porch")   # noqa: E731
     rows = [k * sh for k in range(int(f["levels"])) if k * sh < H]
-    posts = set(range(u, u + w, 3)) | {u + w - 1}
+    posts = set(f["posts"]) if f.get("posts") is not None else set(range(u, u + w, 3)) | {u + w - 1}
     middle = {u + w // 2 - 1, u + w // 2}
+    railing, rail = _rail(f, mats)
     for j in rows:
         for t in range(u, u + w):
             for o in range(1, D + 1):
                 cv.put(local(m, side, t, j, o), "full", mats["floor"], owner, can)
                 edge = o == D or t in (u, u + w - 1)
-                if edge and not (t in posts and o == D) and not (j == 0 and t in middle and o == D):
-                    cv.put(local(m, side, t, j + 1, o), "fence", mats["railing"], owner, can)
-    for t in posts:
+                if railing and edge and not (t in posts and o == D) and not (j == 0 and t in middle and o == D):
+                    cv.put(local(m, side, t, j + 1, o), railing, rail, owner, can)
+    if f.get("support"):
+        for j, top in zip(rows, [*rows[1:], H]):
+            _held(cv, m, side, sorted(posts), D, j + 1, top, f["support"], mats, owner, can)
+    for t in posts if not f.get("support") else ():
         for j in range(1, H):
             if j not in rows:
                 cv.put(local(m, side, t, j, D), "fence", mats["railing"], owner, can)
@@ -436,15 +484,21 @@ def fire_escape(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None
 
 
 def balcony(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
-    """A slab platform outside the wall at row `y` (a floor's row) with a railing round it."""
+    """A slab platform outside the wall at row `y` (a floor's row) with a railing round it, on what
+    `support` says (`_held`) at `posts`; without one it stands out from the wall by itself."""
     side, u, w, D, y = f["side"], f["u"], f["w"], int(f["depth"]), int(f["y"])
     owner = ("out", m["id"])
+    railing, rail = _rail(f, mats)
+    held = f.get("support") and f["support"] != "none"
     for t in range(u, u + w):
         for o in range(1, D + 1):
-            cv.put(local(m, side, t, y, o), "slab_top", mats["trim"], owner, _free)
+            cv.put(local(m, side, t, y, o), "slab_bottom" if held else "slab_top", mats["trim"], owner, _free)
             edge = o == D or t in (u, u + w - 1)
-            if edge:
-                cv.put(local(m, side, t, y + 1, o), "fence", mats["railing"], owner, _free)
+            if edge and railing:
+                cv.put(local(m, side, t, y + 1, o), railing, rail, owner, _free)
+    if held:
+        us = f["posts"] if f.get("posts") is not None else _spread(max(2, w // 4 + 1), u, u + w - 1)
+        _held(cv, m, side, sorted(us), D, 0, y, f["support"], mats, owner, _free)
 
 
 def bay(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:

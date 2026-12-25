@@ -8,8 +8,9 @@ Each step runs in its own environment:
 
 1. r2m_vlm: the vision model reads the photo (what kind of building, its style, its parts
    and roofs), finds the main building and its windows and doors, and outlines what its front
-   is made of; the segmentation model finds the building's pixels (`refine prepare`)
-                                -> <stem>.read.json, <stem>.photo.json, <stem>.drawing.json, _work/<stem>/
+   is made of, its blocks and its porches; the segmentation model finds the building's pixels (`refine prepare`)
+                                -> <stem>.read.json, <stem>.photo.json, <stem>.drawing.json,
+                                   <stem>.outlines.json, _work/<stem>/
 2. r2m_measure: MapAnything measures the building and places each window and door on its
    walls (`measure`)            -> <stem>.measure.json
 3. r2m_vlm: the blueprint is composed and built, compared with the photo and corrected

@@ -60,6 +60,10 @@ TRIMS = ("quartz_block", "dark_oak_planks", "spruce_planks", "stone_bricks", "po
 DOORS = ("spruce_planks", "birch_planks", "dark_oak_planks", "mangrove_planks", "oak_planks", "warped_planks",
          "crimson_planks", "acacia_planks", "jungle_planks", "pale_oak_planks", "cherry_planks")
 
+# shutter colours no wood comes in: painted on the wall beside the window (`build._window`)
+PAINTED_SHUTTERS = ("gray_concrete", "cyan_terracotta", "polished_andesite", "light_blue_terracotta", "blue_terracotta", "smooth_quartz")
+SHUTTERS = DOORS + PAINTED_SHUTTERS
+
 # colour words at their usual L*a*b*; a phrase is the mean of the words it has
 WORDS = {"white": (92, 0, 3), "whitewashed": (92, 0, 3), "ivory": (90, 0, 9), "cream": (87, 1, 16), "beige": (80, 2, 17),
          "tan": (72, 4, 24), "sand": (80, 2, 22), "sandstone": (78, 3, 22), "buff": (76, 5, 24), "khaki": (70, 1, 24),
@@ -97,11 +101,12 @@ def block_lab(block: str) -> tuple:
     return tuple(float(v) for v in lab_colours(np.array(game_colour(block)[:3], float)))
 
 
-def colour_target(word, seen) -> tuple | None:
+def colour_target(word, seen, exact: bool = False) -> tuple | None:
     """The colour to build: the word's, moved a little towards the photo's pixels (`seen`,
     L*a*b*). The light changes lightness most and washes colour out, so lightness moves little,
     a word's colour is never bleached by grey pixels, and a grey or white stays one under a
-    blue sky. Without a word, the pixels."""
+    blue sky. Without a word, the pixels. `exact`: the pixels are this surface's alone (outlined): shade
+    only darkens, so one brighter than its word is brighter."""
     w = word_lab(str(word or ""))
     if seen is None:
         return w
@@ -114,14 +119,23 @@ def colour_target(word, seen) -> tuple | None:
     share = 0.5 if far < 20 else 10.0 / far
     if cs < 0.6 * cw or (cw < 6 and cs < 15):
         share = 0.0
-    dL = float(np.clip(0.2 * (s[0] - w[0]), -7, 7))
+    if exact and s[0] > w[0]:
+        dL = brighter(s[0] - w[0], cw < 14 and cs < 15)
+    else:
+        dL = float(np.clip(0.2 * (s[0] - w[0]), -7, 7))
     return float(w[0] + dL), *(float(v) for v in w[1:] + (s - w)[1:] * share)
 
 
-def match(blocks, word=None, seen=None, default: str | None = None) -> str:
+def brighter(by: float, grey: bool) -> float:
+    """How much lighter than its name to take a surface whose own pixels are `by` lighter: "grey" says
+    little about how light a grey is, "brown" and "red" more."""
+    return min(0.8 * by, 30.0) if grey else min(0.5 * by, 22.0)
+
+
+def match(blocks, word=None, seen=None, default: str | None = None, exact: bool = False) -> str:
     """The one of `blocks` nearest the colour a word and the photo's pixels give; without
     either, `default` (else the first). Hue counts more than lightness: a wall in shade keeps its colour."""
-    target = colour_target(word, seen)
+    target = colour_target(word, seen, exact)
     if target is None:
         return default or blocks[0]
     named = word_lab(str(word or ""))
@@ -151,7 +165,8 @@ def wall_target(words, seen, white: float | None = None) -> tuple | None:
     # (an earth colour's name says more colour than such a wall has)
     earth = any(e in str(w) for w in words for e in EARTH)
     share = 0.15 if cs < 0.6 * cm and cm > 14 and not earth else 0.0 if cm < 6 and cs < 15 else 0.5
-    L = mean[0] + float(np.clip(0.5 * (s[0] - mean[0]), -8, 14))     # (dark is mostly shade)
+    L = mean[0] + (brighter(s[0] - mean[0], True) if s[0] > mean[0] and cm < 14 and cs < 15 else
+                   float(np.clip(0.5 * (s[0] - mean[0]), -8, 14)))  # (dark is mostly shade)
     return float(L), *(float(v) for v in mean[1:] + share * (s - mean)[1:])
 
 

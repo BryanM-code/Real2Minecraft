@@ -36,6 +36,9 @@ garage door's `lights` are a row of panes near its top. Kinds: window, door, gar
 one block), arch, round (a rose window), panel (a patch of another material, e.g. brick round
 an entrance). Features (`FEATURE_KINDS`, defaults in `FEATURE_DEFAULTS`): the wall ones
 (`WALL_FEATURES`) take a `side`, `u` and `w`; a clock a `side`; a turret a `corner`.
+A porch, a veranda and a balcony stand on `support` (posts, pillars, columns, arches, brackets or
+none; left out: thin posts under a porch, nothing under a balcony) at the `posts` they list (blocks
+from the wall's left end), behind a `rail` (fence, solid or none).
 
 Block names drop the "minecraft:" prefix; every role must be a block the vocabulary
 (mcvox-v3, 1.21.11) has in the shapes the role needs.
@@ -132,8 +135,8 @@ OPENING_DEFAULTS = {
 FEATURE_DEFAULTS = {"chimney": {"w": 2, "d": 2, "cap": True}, "skylight": {"w": 3, "h": 3, "frame": True},
                     "portico": {"depth": 3, "columns": 0, "pediment": True, "height": 0, "lift": 0, "thick": 1},
                     "porch": {"depth": 3, "height": 4, "railing": True, "wrap": False, "wrap_side": "right",
-                              "deck": True, "posts": None},
-                    "balcony": {"depth": 1, "y": 0},
+                              "deck": True, "posts": None, "support": None, "rail": "fence"},
+                    "balcony": {"depth": 1, "y": 0, "posts": None, "support": None, "rail": "fence"},
                     "dormer": {"w": 3, "h": 2},
                     "bay": {"depth": 1, "y": 1, "h": 3},
                     "dome": {"squash": 1.0, "drum": 0, "lantern": False},
@@ -145,7 +148,7 @@ FEATURE_DEFAULTS = {"chimney": {"w": 2, "d": 2, "cap": True}, "skylight": {"w": 
                     "lantern": {"h": 3, "open": False, "cap": "", "shrink": -1, "w": 0, "on_roof": False},
                     "finial": {"h": 0},
                     "deck": {"depth": 3, "y": 0, "stairs": "right", "rail": True},
-                    "veranda": {"depth": 3, "levels": 2, "roof": "shed"},
+                    "veranda": {"depth": 3, "levels": 2, "roof": "shed", "posts": None, "support": None, "rail": "fence"},
                     "steps": {"top": 0, "rise": 1, "rail": False},
                     "clock": {"r": 1, "j": -1, "t": -1},
                     "turret": {"corner": "front_right", "r": 2, "start": -1, "top": 3, "cap": "cone"},

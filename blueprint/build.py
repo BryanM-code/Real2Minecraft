@@ -14,6 +14,7 @@ import numpy as np
 
 from .minecraft import vocab as V
 
+from .materials import PAINTED_SHUTTERS
 from .spec import load, mass_bounds, material_index, resolve_materials, shape_ok, wall_rows
 
 OUT = {"south": (0, 1), "north": (0, -1), "east": (1, 0), "west": (-1, 0)}        # outward (dx, dz)
@@ -663,12 +664,16 @@ def _window(cv: Canvas, m: dict, o: dict, mats: dict) -> None:
                 cv.put((xz[0] + dx, base + y - 1, xz[1] + dz), "stairs_top_" + BACK[side], mats["sill"], ("out", mid),
                        _empty)
     if o["shutters"]:
-        # one of a pair has only its outer one
+        # one of a pair has only its outer one; a colour no trapdoor comes in is painted on the wall
+        painted = mats["shutter"] in PAINTED_SHUTTERS
         for t in ({"left": (u - 1,), "right": (u + w,)}.get(o["shutters"], (u - 1, u + w))):
             xz = _along(m, side, t, o["y"])
             if xz is None:
                 continue
             for j in range(y, y + h):
+                if painted:
+                    cv.put((xz[0], base + j, xz[1]), "full", mats["shutter"], ("frame", mid), _mine(mid))
+                    continue
                 cv.put((xz[0] + dx, base + j, xz[1] + dz), "trapdoor_open_" + BACK[side], mats["shutter"],
                        ("out", mid), _empty)
 

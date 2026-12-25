@@ -1601,3 +1601,82 @@ class Drawing(unittest.TestCase):
         self.assertIn("glass", cell(b, 4, 2, 9)[1])
         self.assertNotIn("glass", cell(b, 4, 0, 9)[1])
         self.assertNotEqual(cell(b, 1, 1, 10)[1], cell(b, 4, 4, 10)[1])    # a lintel, no side posts
+
+
+class Outlined(unittest.TestCase):
+    """The building's blocks and porches as outlined on the photo (`massing`, `porches`)."""
+
+    MASK = np.ones((100, 200), bool)
+
+    @staticmethod
+    def block(wall, roof, kind="main", top="slope to the camera", storeys=1):
+        import json
+        return json.dumps({"wall_2d": wall, "roof_2d": roof, "block": kind, "roof": top, "storeys": storeys})
+
+    def test_a_block_cut_into_storeys_is_one(self):
+        from blueprint.massing import settle
+        got = settle(self.block([400, 500, 900, 900], [400, 490, 900, 500]) + self.block([400, 200, 900, 500], [400, 100, 900, 200],
+                                                                                        storeys=2), self.MASK)
+        self.assertEqual([(b["storeys"], b["wall"]) for b in got], [(2, [0.4, 0.2, 0.9, 0.9])])
+
+    def test_numbers_in_quotes_cut_off_answers_and_neighbours(self):
+        from blueprint.massing import settle
+        mask = self.MASK.copy()
+        mask[:, 140:] = False
+        text = self.block(["100", "300", "600", "900"], ["100", "200", "600", "300"]) + self.block([750, 300, 990, 900], None) + '{"wall_2d": [1'
+        self.assertEqual([b["wall"] for b in settle(text, mask)], [[0.1, 0.3, 0.6, 0.9]])
+
+    def test_a_tower_stays_and_a_cupola_goes(self):
+        from blueprint.massing import settle
+        church = self.block([200, 500, 700, 900], [200, 400, 700, 500])
+        got = settle(church + self.block([240, 200, 370, 600], [280, 0, 340, 200], "tower", "spire", 4), self.MASK)
+        self.assertEqual([b["block"] for b in got], ["tower", "main"])
+        self.assertGreater(got[0]["wall"][3], 0.8)                          # it stands on the ground
+        got = settle(church + self.block([400, 330, 480, 400], [400, 300, 480, 330], "tower", "pyramid"), self.MASK)
+        self.assertEqual([b["block"] for b in got], ["main"])
+
+    def test_the_parts_take_the_outlines_sizes(self):
+        from blueprint.massing import outlined, settle
+        form = {"parts": [{"part": "main", "width_m": 20, "depth_m": 8, "eave_m": 6, "storeys": 2, "roof": "gable", "pitch_deg": 45}]}
+        blocks = settle(self.block([0, 600, 500, 900], [0, 500, 500, 600]) + self.block(
+            [500, 300, 1000, 900], [500, 200, 1000, 300], "wing", "gable end to the camera", 2), self.MASK)
+        got = outlined(form, blocks, 2.0)["parts"]
+        self.assertEqual([(p["width_m"], p["eave_m"], p["storeys"], p["from"]) for p in got], [(10.0, 3.0, 1, 0), (10.0, 6.0, 2, 0)])
+        self.assertLess(got[1]["pitch_deg"], 30)                            # as low as it is outlined
+        self.assertIsNone(outlined(form, [], 2.0))
+
+    def test_porches_as_outlined(self):
+        from blueprint import porches
+        from blueprint.compose import compose
+        bp = load(compose({"parts": [{"part": "main", "storeys": 2, "roof": "gable"}], "porch": "front"}))
+        cam = {"yaw": 0.0, "eye": 0.3, "dist": 4.0, "tilt": 1.0}
+        item = {"what": "porch", "held": "arches", "supports": 3, "rail": "none", "roofed": True, "colour": "white", "box": [0.0, 0.6, 0.5, 1.0]}
+        got = dict(bp, features=[dict(f) for f in bp["features"]], materials=dict(bp["materials"]))
+        porches.put(got, build(bp), [item], cam, {}, [[0.0, 0.3, 1.0, 1.0]])
+        new = [f for f in got["features"] if f["kind"] == "porch"]
+        self.assertEqual([(f["support"], len(f["posts"]), f["rail"]) for f in new], [("arches", 3, "none")])
+        self.assertLess(new[0]["w"], 0.7 * bp["masses"][0]["w"])            # not the whole front
+        self.assertEqual(got["materials"]["railing"], "pale_oak_planks")
+        b = build(load(got))
+        self.assertEqual(len(porches.seen(load(got), b, cam)), 1)
+        gone = dict(bp, features=list(bp["features"]), materials=dict(bp["materials"]))
+        porches.put(gone, build(bp), [], cam, {"porch": False, "veranda": False})
+        self.assertFalse([f for f in gone["features"] if f["kind"] == "porch"])      # neither outlined nor said
+
+    def test_supports_and_painted_shutters(self):
+        from blueprint.compose import compose
+        base = compose({"parts": [{"part": "main", "storeys": 2, "roof": "gable"}]})
+        for support in ("posts", "pillars", "columns", "arches", "brackets"):
+            f = {"kind": "balcony", "mass": base["masses"][0]["id"], "side": "south", "u": 1, "w": 7, "y": 5, "depth": 2,
+                 "support": support, "posts": [1, 7]}
+            self.assertTrue(build(load(dict(base, features=[f])))["shape"].any())
+        win = [dict(o, shutters=True) for o in base["openings"] if o["kind"] == "window" and o["side"] == "south"][:1]
+        b = build(load(dict(base, openings=win, materials=dict(base["materials"], shutter="polished_andesite"))))
+        m, o = base["masses"][0], win[0]
+        self.assertEqual(cell(b, m["x"] + o["u"] - 1, m["y"] + o["y"], m["z"] + m["d"] - 1)[1], "polished_andesite")
+
+    def test_a_missing_porch_and_a_bright_roof_count(self):
+        from blueprint import materials, score
+        self.assertEqual(score.covered([[0, 0.5, 0.5, 1]], [[0, 0.5, 0.5, 1]]), 1.0)
+        self.assertEqual(score.covered([[0, 0.5, 0.5, 1]], []), 0.0)
+        self.assertGreater(materials.colour_target("brown", (78, 6, 14), True)[0], materials.colour_target("brown", (78, 6, 14))[0] + 8)

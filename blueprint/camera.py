@@ -78,7 +78,14 @@ def surface_points(occ: np.ndarray) -> np.ndarray:
     c = np.argwhere(occ & ~inner).astype(np.float32)
     steps = (0.0, 0.5, 1.0) if len(c) < 4000 else (0.0, 1.0) if len(c) < 15000 else (0.5,)   # a block is a pixel there
     o = np.array(np.meshgrid(steps, steps, steps), np.float32).reshape(3, -1).T
-    return np.unique((c[:, None] + o[None]).reshape(-1, 3), axis=0)
+    if len(c) == 0:
+        return np.empty((0, 3), np.float32)
+    # each point once, in order: marked on a grid of half blocks
+    half = np.zeros(tuple(2 * n + 1 for n in occ.shape), bool)
+    q = (2 * c).astype(np.int32)
+    for d in (2 * o).astype(np.int32):
+        half[q[:, 0] + d[0], q[:, 1] + d[1], q[:, 2] + d[2]] = True
+    return np.argwhere(half).astype(np.float32) / 2
 
 
 def outline(points: np.ndarray, size: tuple, cam: dict, px: int = 150) -> np.ndarray:

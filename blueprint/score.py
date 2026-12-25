@@ -37,7 +37,7 @@ N = 96                   # the square the outlines are fitted into
 # proportions at half weight: the outline already holds the frame's height / width, and at full
 # weight a split-level house built level (taller, so closer in aspect) tied with the right one
 WEIGHTS = {"outline": 2.0, "proportions": 0.5, "roof_line": 0.5, "sections": 1.0, "windows": 1.0, "doors": 0.5,
-           "garages": 1.0, "colour": 0.5, "plan": 0.5}
+           "garages": 1.0, "colour": 1.0, "plan": 0.5, "porches": 0.75, "shutters": 0.25}
 # the renderer darkens the walls it draws, as the game does (`render.SHADE`: 0.8 and 0.6):
 # undone before a build's colours are compared with a photo's
 RENDER_GAIN = 1 / 0.75
@@ -304,6 +304,11 @@ def compare(photo: dict, build: dict) -> dict:
                 continue                               # neither has any: nothing to score
             s, pairs, missing, extra = (match3d if on_building else match)(pk, bk)
             out[key] = (s, {"photo": len(pk), "build": len(bk), "matched": len(pairs)})
+    pp, bp = photo.get("porches"), build.get("porches")
+    if pp is not None and bp is not None and (pp or bp):
+        out["porches"] = (covered(pp, bp), {"photo": len(pp), "build": len(bp)})
+    if photo.get("shutters") is not None and build.get("shutters") is not None and (photo["shutters"] or build["shutters"]):
+        out["shutters"] = (1.0 - abs(photo["shutters"] - build["shutters"]), (photo["shutters"], build["shutters"]))
     if photo.get("plan") and build.get("plan"):
         e = abs(math.log(max(build["plan"], 1e-3) / max(photo["plan"], 1e-3)))
         out["plan"] = (math.exp(-e / 0.4), e)
@@ -316,6 +321,18 @@ def compare(photo: dict, build: dict) -> dict:
     wsum = sum(WEIGHTS[k] for k in out)
     out["total"] = (sum(WEIGHTS[k] * v[0] for k, v in out.items()) / wsum, None)
     return out
+
+
+def covered(a: list, b: list, n: int = 80) -> float:
+    """How well two sets of boxes (fractions of the frame) cover the same places: shared area over all of it."""
+    grids = []
+    for boxes in (a, b):
+        g = np.zeros((n, n), bool)
+        for x0, y0, x1, y1 in boxes:
+            x0, y0, x1, y1 = (min(1.0, max(0.0, v)) for v in (x0, y0, x1, y1))
+            g[int(y0 * n):int(math.ceil(y1 * n)), int(x0 * n):int(math.ceil(x1 * n))] = True
+        grids.append(g)
+    return float((grids[0] & grids[1]).sum() / max(1, (grids[0] | grids[1]).sum()))
 
 
 def _kept(photo: dict) -> np.ndarray:
