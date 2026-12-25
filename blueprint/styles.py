@@ -307,6 +307,18 @@ FEATURES = {
                "belvedere)"),
     "bell_gable": ('"bell_gable": true|false',
                    "a flat wall rising above the roof at the front with arched openings for bells (an espadana)"),
+    "sign": ('"sign": true|false', "a band or board with a name or lettering on it, across the front over the ground floor"),
+    "cornice": ('"cornice": true|false',
+                "a thick moulded ledge that sticks out along the very top of the walls, under a flat roof or parapet"),
+    "giant_columns": ('"giant_columns": true|false',
+                      "round columns two or more storeys high standing in front of the wall, or holding up a pediment"),
+    "belfry": ('"belfry": true|false', "a tower whose top storey is open, with arched openings (for bells) on its sides"),
+    "tapered": ('"tapered": true|false',
+                "a tower or building whose walls lean inwards, clearly narrower at the top than at the foot"),
+    "curved_gable": ('"curved_gable": true|false',
+                     "a front gable whose edge is a curve or scrolls, rising above the roof behind it (Dutch, "
+                     "Cape Dutch, baroque)"),
+    "curved_front": ('"curved_front": true|false', "a front wall that is curved in plan, bowing out towards the street"),
     "glass_roof": ('"glass_roof": true|false',
                    "a roof of glass panes in a frame (a glasshouse, market hall, train shed or atrium)"),
 }

@@ -27,7 +27,7 @@ from __future__ import annotations
 import copy
 import math
 
-from .materials import BASES, DOORS, ROOFS, TRIMS, WALLS, pick
+from .materials import BASES, DOMES, DOORS, ROOFS, TRIMS, WALLS, block_lab, match, word_lab
 from .spec import PITCHES, material_index, shape_ok
 from .styles import KINDS, STYLES
 
@@ -46,19 +46,18 @@ STYLE_ALIASES = {"georgian": "colonial", "cape_cod": "colonial", "federal": "col
                  "greek_revival": "neoclassical", "chalet": "alpine", "nordic": "scandinavian", "ottoman": "islamic",
                  "pueblo": "adobe", "pueblo_revival": "adobe", "southwestern": "adobe", "mud_brick": "adobe",
                  "sudano_sahelian": "adobe"}
-WALLS2 = dict(WALLS, metal=[("", "light_gray_concrete")], logs=[("", "spruce_log")],
-              timber_frame=[("", "white_terracotta")])
-# (pink: the game's pink terracotta is a dull brick red; painted pink is pale, white terracotta's pink beige)
-WALL_COLOURS = [("green", "green_terracotta"), ("blue", "light_blue_terracotta"), ("yellow", "yellow_terracotta"),
-                ("pink", "white_terracotta"), ("red", "red_terracotta"), ("orange", "orange_terracotta"),
-                ("purple", "purple_terracotta"),
-                # earth tones (adobe, Spanish and Mexican stucco painted tan, ochre, brown)
-                ("ochre", "yellow_terracotta"), ("terracotta", "terracotta"), ("adobe", "packed_mud"),
-                ("dark brown", "brown_terracotta"), ("brown", "terracotta"), ("tan", "white_terracotta"),
-                ("sand", "smooth_sandstone"), ("khaki", "smooth_sandstone"), ("salmon", "pink_terracotta"),
-                ("peach", "white_terracotta"), ("olive", "green_terracotta")]
 ROOF_KINDS = ("gable", "cross_gable", "hip", "flat", "shed", "mansard", "gambrel", "dome", "cone", "spire", "pyramid",
               "sawtooth", "pagoda", "barrel", "butterfly", "onion_dome", "clipped_gable", "hip_and_gable")
+# where the floors, seen through the windows, are stone or concrete rather than boards
+STONE_FLOOR_STYLES = ("art_deco", "international", "modern", "brutalist", "soviet", "industrial", "futuristic",
+                      "mid_century", "beaux_arts", "neoclassical")
+STONE_FLOOR_KINDS = ("skyscraper", "office", "apartment", "hospital", "parking", "station", "hangar_airport", "factory",
+                     "warehouse", "stadium", "government", "library_museum")
+# wall materials whose corners are finished with boards or posts in the trim's colour
+CORNER_BOARDS = ("wood_siding", "logs", "timber_frame")
+# styles whose windows have a heavy surround: a lintel in the trim's colour over each
+LINTEL_STYLES = ("victorian", "baroque", "beaux_arts", "renaissance", "neoclassical", "art_nouveau", "colonial",
+                 "romanesque", "mediterranean")
 # styles whose hip roofs end in small gables at the top (irimoya, xieshan)
 GABLET_STYLES = ("japanese", "chinese")
 # how far each answer to "eaves" puts a pitched roof's edge out from the walls, in blocks
@@ -87,6 +86,8 @@ STEEP_STYLES = ("gothic", "victorian", "tudor", "medieval", "scandinavian", "rom
 # kinds whose roof, when the photo cannot see it, is flat (tall or commercial buildings from the street)
 FLAT_KINDS = ("skyscraper", "office", "apartment", "hotel", "hospital", "shop", "warehouse", "factory", "station",
               "stadium", "parking", "hangar_airport", "school", "gas_station", "library_museum", "government")
+# buildings whose name is written on their wall (a house's or a town hall's sign is a small board or a post)
+SIGN_KINDS = ("shop", "restaurant", "theatre", "stadium", "hangar_airport", "station", "warehouse", "factory")
 # kinds whose stacked roofs make a pagoda's tiers (elsewhere upturned eaves are one roof)
 PAGODA_KINDS = ("mosque_temple", "tower", "other")
 # a row's houses in turn when they differ: the form's wall block first, then these
@@ -137,39 +138,67 @@ def _wall_material(form: dict) -> str:
     return str(wall.get("material") or "").lower()
 
 
-def palette(form: dict, style: str, overrides: dict | None = None) -> dict:
-    """Block per role: the style's palette, then what the model reports, then `overrides`."""
-    st = STYLES[style]["palette"]
+def _wall_block(wall: dict, seen, default: str) -> str:
+    """The block for a wall a reading describes ({"material", "colour"}) and the photo shows
+    (`seen`, L*a*b*): of the blocks its material comes in (painted ones when it names none)."""
+    material, colour = str(wall.get("material") or "").lower(), str(wall.get("colour") or "").lower()
+    if material not in WALLS and not colour:
+        return default
+    if material == "logs":
+        if seen is None or not word_lab(colour):
+            seen = None
+        else:                                              # logs are one brown, lighter or darker: as the photo has them
+            word = word_lab(colour)
+            return min(WALLS["logs"], key=lambda b: math.dist(block_lab(b), ((word[0] + 2 * seen[0]) / 3, *word[1:])))
+    if material == "glass" and set(colour.split()) & {"white", "clear", "silver", "transparent"}:
+        return "glass"
+    if material == "brick" and "red" in colour.split():
+        colour = "red brick"
+    return match(WALLS.get(material, WALLS["stucco"]), colour, seen, default if material not in WALLS else None)
+
+
+def palette(form: dict, style: str, overrides: dict | None = None, colours: dict | None = None,
+            kind: str = "other") -> dict:
+    """Block per role: the style's palette, then what the model reports and the photo's pixels
+    show (`colours`: {"wall", "roof"} as L*a*b*, `segment.part_colours`), then `overrides`."""
+    st, seen = STYLES[style]["palette"], colours or {}
     mats = {"wall": "smooth_sandstone", "wall_base": "stone_bricks", "trim": "dark_oak_planks", "roof": "stone_bricks",
             "window": "glass", "door": "spruce_planks", "garage": "smooth_quartz", "chimney": "bricks", "skylight": "glass",
-            "column": "smooth_quartz", "dome": "oxidized_cut_copper", "railing": "dark_oak_planks", "floor": "spruce_planks"}
+            "column": "smooth_quartz", "dome": "oxidized_cut_copper", "railing": "dark_oak_planks",
+            "floor": "smooth_stone" if style in STONE_FLOOR_STYLES or kind in STONE_FLOOR_KINDS else "spruce_planks"}
     mats.update({k: v for k, v in st.items() if k in ("wall", "trim", "roof", "window", "column", "dome", "shutter")})
     if st.get("base"):
         mats["wall_base"] = st["base"]
     wall = form.get("wall") if isinstance(form.get("wall"), dict) else {}
-    material, colour = str(wall.get("material", "")).lower(), str(wall.get("colour", "")).lower()
-    if material in WALLS2:
-        block = pick(WALLS2[material], colour)
-        # painted walls in a colour their table lacks (pink concrete): the coloured terracottas
-        if material in ("wood_siding", "stucco", "concrete", "metal") and not any(
-                k for k, _ in WALLS2[material] if k and k in colour):
-            block = next((b for k, b in WALL_COLOURS if k in colour), block)
-        mats["wall"] = block
+    mats["wall"] = _wall_block(wall, seen.get("wall"), mats["wall"])
+    if "glass" in mats["wall"]:                       # a glass building's panes are its colour
+        mats["window"] = mats["wall"]
     base = form.get("base") if isinstance(form.get("base"), dict) else {}
     if str(base.get("material", "")).lower() in BASES:
         mats["wall_base"] = BASES[str(base["material"]).lower()]
     if form.get("trim_colour"):
-        mats["trim"] = pick(TRIMS, form.get("trim_colour"))
+        mats["trim"] = match(TRIMS, form.get("trim_colour"), None, mats["trim"])
     if form.get("roof_colour"):
-        mats["roof"] = pick(ROOFS, form.get("roof_colour"))
+        mats["roof"] = match(ROOFS, form.get("roof_colour"), seen.get("roof"), mats["roof"])
     if form.get("door_colour"):
-        mats["door"] = pick(DOORS, form.get("door_colour"))
+        mats["door"] = match(DOORS, form.get("door_colour"), None, mats["door"])
+    # a sign stands out against its wall: dark on a light one, light on a dark one
+    mats["sign"] = match(TRIMS, form["sign_colour"], None, mats["trim"]) if form.get("sign_colour") else \
+        "gray_concrete" if (block_lab(mats["wall"]) or (60,))[0] > 55 else "smooth_quartz"
+    if form.get("dome_colour"):
+        mats["dome"] = match(DOMES, form.get("dome_colour"), None, mats["dome"])
+    elif form.get("roof_colour"):                          # a dome is roofed as the building is, not in copper
+        mats["dome"] = match(DOMES, form.get("roof_colour"), None, mats["dome"])
     for role, block in (overrides or {}).items():
         if role in mats and material_index(str(block)) is not None:
             mats[role] = str(block)
+    # the trim's colour in a block that has the shape the role needs
     for role, need in (("roof_edge", "slab_bottom"), ("sill", "stairs_north"), ("shutter", "trapdoor_open_north")):
-        mats[role] = mats["trim"] if shape_ok(need, mats["trim"]) else ("dark_oak_planks" if role != "roof_edge"
-                                                                        else mats["roof"])
+        having = [b for b in TRIMS + DOORS if shape_ok(need, b)]
+        mats[role] = mats["trim"] if shape_ok(need, mats["trim"]) else match(
+            having, form.get("trim_colour"), None if form.get("trim_colour") else block_lab(mats["trim"]))
+    if form.get("shutter_colour"):
+        mats["shutter"] = match(DOORS, form.get("shutter_colour"), None, mats["shutter"])
     if not shape_ok("fence", mats["railing"]):
         mats["railing"] = "dark_oak_planks"
     return mats
@@ -222,8 +251,10 @@ def _main_index(parts: list) -> int:
 
 
 def compose(form: dict, style=None, kind=None, measure: dict | None = None, blocks_per_m: float | None = None,
-            site: bool = False, adjust: dict | None = None) -> dict:
-    """A blueprint-1 dict for the building the form describes (see the module docstring)."""
+            site: bool = False, adjust: dict | None = None, colours: dict | None = None) -> dict:
+    """A blueprint-1 dict for the building the form describes (see the module docstring);
+    `colours` are the photo's own (`segment.part_colours`: {"wall", "roof", "parts": {part number:
+    {"wall", "roof"}}} in L*a*b*)."""
     form = form if isinstance(form, dict) else {}
     adjust = adjust if isinstance(adjust, dict) else {}
     style, kind = style_of(style), kind_of(kind)
@@ -297,7 +328,13 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     bpm = blocks_per_m or min(2.0, BIG / max(width_m, depth_m, total_h_m * 1.25, 1.0))
     if storey_m * bpm < 4:                             # a storey needs 4 blocks: scale up, keeping proportions
         bpm = 4.0 / storey_m
-    storey_h = max(4, min(8, round(storey_m * bpm)))
+    # storeys taller than a build's should be make the whole building smaller, not its walls lower: its
+    # height over its width is the photo's (tall storeys: a church's nave, a hall)
+    cap = 12 if kd["storey_m"] >= 4.5 and not row else 8
+    if not blocks_per_m and storey_m * bpm > cap:
+        least = max(9.0, 5.0 * len(parts), 2.5 * across if top_storeys < 12 else 0.0)     # room for its parts and windows
+        bpm = max(cap / storey_m, min(bpm, least / max(width_m, 1e-6)))
+    storey_h = max(4, min(cap, round(storey_m * bpm)))
     width = max(7, round(width_m * bpm))
     depth = max(7, round(depth_m * bpm))
     # --- parts: widths by share (or by their metres), left to right ---------------------------
@@ -320,8 +357,10 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     base_form = form.get("base") if isinstance(form.get("base"), dict) else {}
     has_base = str(base_form.get("material", "none")).lower() in BASES
     pitches = adjust.get("pitch") if isinstance(adjust.get("pitch"), dict) else {}
-    mats0 = palette(form, style, adjust.get("materials") if isinstance(adjust.get("materials"), dict) else None)
+    mats0 = palette(form, style, adjust.get("materials") if isinstance(adjust.get("materials"), dict) else None,
+                    colours, kind)
     x = 0
+    own_houses = [p for p in parts if isinstance(p.get("wall"), dict)]
     main_depth = depth
     rows = []
 
@@ -377,6 +416,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
             walls = storeys[i] * storey_h + below
         walls = max(3, round(walls * padj(i, "height", 1.0)))
         y0 += round(padj(i, "level", 0.0))
+        if role == "tower" and i != main_i and y0 > 0:     # parts stand side by side: a tower whose floor is up high
+            walls, y0 = walls + y0, 0                      # (it rises from a roof) would hang in the air there
         below = max(0, -y0)
         others = max([sv for j, sv in enumerate(storeys) if j != i] or [0])
         if role == "tower" and i != main_i and storeys[i] <= others and (kind in TOWER_KINDS or style in TOWER_STYLES):
@@ -472,7 +513,9 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
                 "battlements": battlements and roof_kind == "flat", "clip": clip, "profile": profile}
         gables = row["gables"] if row else (str(form.get("gables") or "").lower() if i == main_i else "")
         if gables in ("stepped", "curved") and roof_kind == "gable":       # a row's, or one building's front gable
-            roof["gable_end"] = "stepped"
+            roof["gable_end"] = gables
+        elif form.get("curved_gable") and i == main_i and roof_kind == "gable" and ridge == "z":
+            roof.update(gable_end="curved", overhang=0)
         decor = []
         for flag, dec in (("half_timbering", "half_timber"), ("pilasters", "pilasters"), ("buttresses", "buttresses"),
                           ("curtain_wall", "curtain")):
@@ -480,6 +523,9 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
                 decor.append(dec)
         if p.get("window_style") == "curtain" and "curtain" not in decor:
             decor.append("curtain")
+        if form.get("cornice") and role != "tower" and (roof_kind == "flat" and roof["overhang"] == 0
+                                                       or roof_kind in ("mansard", "dome")):
+            decor.append("cornice")
         if style == "adobe" and roof_kind == "flat":
             decor.append("vigas")
         mid = f"p{i}"
@@ -487,7 +533,7 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         own_base = base_p in BASES
         sh_i = storey_h
         if "eave_m" in p and i != main_i and _f(p.get("eave_m")) > 0:      # its own storeys in its own height
-            sh_i = max(4, min(8, walls // max(1, storeys[i])))
+            sh_i = max(4, min(cap, walls // max(1, storeys[i])))
         # (the floors under its walls' top: a part the loop made lower kept its upper floors, a car
         # park's decks floating over it)
         floors = sorted({0, *(f for f in (below + k * storey_h for k in range(storeys[i])) if f < walls - 2)}) \
@@ -504,7 +550,16 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
                 "storey_h": sh_i, "floors": floors, "plinth": plinth, "decor": decor, "roof": roof}
         if own_base:
             mass["materials"] = {"wall_base": BASES[base_p]}
-        if row and row["varied"]:
+        if _wall_material(form if not isinstance(p.get("wall"), dict) else p) not in CORNER_BOARDS:
+            mass["corner_trim"] = False
+        if not row or len(own_houses) == len(parts):       # a row's houses each their own, where they were read
+            _own_materials(mass, p, mats0, ((colours or {}).get("parts") or {}).get(i) or {}, floors)
+        if form.get("curved_front") and i == main_i and shape == "box" and not row:
+            if roof_kind == "flat" and w >= 7 and d >= 7:
+                mass.update(shape="bowed", bow=max(2, min(round(w * 0.22), d // 3)))
+            else:
+                conflicts.append(f"a curved front asked: the main block's {roof_kind} roof is straight")
+        if row and row["varied"] and len(own_houses) != len(parts):
             walls_cycle = [mats0["wall"]] + [b for b in ROW_WALLS if b != mats0["wall"]]
             mass["materials"] = dict(mass.get("materials") or {}, wall=walls_cycle[i % len(walls_cycle)])
         masses.append(mass)
@@ -601,7 +656,11 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     where = str(towers.get("where") or "corners").lower()
     spots = {"left": [(main["x"] - tw // 2, main["z"] + main["d"] - tw)],
              "right": [(main["x"] + main["w"] - tw + tw // 2, main["z"] + main["d"] - tw)],
-             "centre": [(main["x"] + (main["w"] - tw) // 2, main["z"] + (main["d"] - tw) // 2)],
+             # over a gable that faces the front, a tower stands just behind it (behind the whole roof
+             # nobody in the street would see it)
+             "centre": [(main["x"] + (main["w"] - tw) // 2,
+                         main["z"] + main["d"] - tw - 1 if main["roof"]["type"] == "gable" and
+                         main["roof"].get("ridge", "x") == "z" else main["z"] + (main["d"] - tw) // 2)],
              "front": [(main["x"] + (main["w"] - tw) // 2, main["z"] + main["d"] - tw + tw // 2)],
              "corners": [(main["x"] - 1, main["z"] + main["d"] - tw + 1), (main["x"] + main["w"] - tw + 1, main["z"] + main["d"] - tw + 1),
                          (main["x"] - 1, main["z"] - 1), (main["x"] + main["w"] - tw + 1, main["z"] - 1)]}.get(where, [])
@@ -632,9 +691,13 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         masses.append({"id": "silo", "x": sx, "z": main["z"] + 1, "w": 5, "d": 5, "shape": "round", "y": main["y"],
                        "walls": main["walls"] * 2, "floors": [0], "roof": {"type": "dome"}})
     # --- openings on each part -----------------------------------------------------------------
-    win_h = max(2, storey_h - 3)
+    full_h = max(2, storey_h - 3)
     door_done = False
     for r, mass in zip(rows, masses):
+        # no taller for its width than the photo's: a tall storey's windows are not all tall windows
+        tall = WINDOW_TALL.get(r["p"].get("window_height"), WINDOW_TALL["normal"])
+        win_h = max(1, min(full_h, round(tall * (2 if mass["w"] < 9 else 3))))
+        up = (full_h - win_h) // 2                         # in the middle of its storey
         p, mid, w = r["p"], mass["id"], mass["w"]
         front = p.get("front") if isinstance(p.get("front"), dict) else {}
         n_top = _int(p.get("windows_across"), 2, 0, 40)
@@ -648,7 +711,7 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         n = 1 if style_w == "ribbon" else n_top
         floors_n = max(1, min(r["storeys"], (mass["walls"] - r["below"]) // storey_h))
         for k in range(floors_n):
-            row_y = r["below"] + k * storey_h + (2 if storey_h >= 6 else 1)
+            row_y = r["below"] + k * storey_h + (2 if storey_h >= 6 else 1) + up
             if row_y + win_h > mass["walls"]:
                 break
             count = n if k > 0 else _int(front.get("ground_windows"), n, 0, 40)
@@ -666,6 +729,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
                     o["mullions"] = list(range(3, ww - 1, 3))
                 openings.append(o)
         g0 = r["below"] + (2 if storey_h >= 6 else 1)
+        if not front.get("wide_window"):
+            g0 += up
         g_h = min(win_h, mass["walls"] - g0 - 1)           # short walls (a pagoda tier's) get short windows
         if form.get("arcade"):
             # arches in plaster are cut in the wall (a trim frame round each one darkened a whitewashed front)
@@ -720,7 +785,7 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         for side in sides:                                 # the walls the photo barely shows
             length = mass["d"] if side != "north" else w
             for k in range(floors_n):
-                row_y = r["below"] + k * storey_h + (2 if storey_h >= 6 else 1)
+                row_y = r["below"] + k * storey_h + (2 if storey_h >= 6 else 1) + up
                 if row_y + win_h > mass["walls"]:
                     break
                 for u in _positions(max(1, length // 6), win_w, length):
@@ -788,11 +853,14 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
             conflicts.append("a porch and a portico asked on the main front: the porch kept")
     if _int(portico.get("columns"), 0, 0, 20) >= 2:
         n = _int(portico["columns"], 4, 2, 20)
-        pw = min(main["w"] - 2, max(5, n * 3 - 2))
+        # columns as thick as the photo's where the front is long enough for them
+        giant = bool(form.get("giant_columns"))
+        thick = 2 if (giant or portico.get("thick")) and main["w"] >= 4 * n + 2 and storey_h * main_row["storeys"] >= 8 else 1
+        pw = min(main["w"] - 2, max(5, n * (4 if thick == 2 else 3) - 2))
         features.append({"kind": "portico", "mass": main["id"], "side": "south", "u": (main["w"] - pw) // 2, "w": pw,
-                         "depth": max(3, round(main["d"] * 0.18)), "columns": n,
+                         "depth": max(3, round(main["d"] * 0.18)), "columns": n, "thick": thick,
                          "pediment": bool(portico.get("pediment", True)),
-                         "height": min(main["walls"] - 1, max(storey_h, main["walls"] - (storey_h if main_row["storeys"] > 2 else 0)))})
+                         "height": min(main["walls"] - 1, max(storey_h, main["walls"] - (storey_h if main_row["storeys"] > 2 and not giant else 0)))})
     dome = form.get("dome") if isinstance(form.get("dome"), dict) else {}
     domed_tower = any(r["role"] == "tower" and mm["roof"]["type"] == "dome" for r, mm in zip(rows, masses))
     if domed_tower and kind not in DOME_KINDS and main["roof"]["type"] != "dome":
@@ -880,7 +948,7 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         features.append({"kind": "canopy", "x0": main["x"], "x1": main["x"] + main["w"] - 1, "z0": main["z"] + main["d"] + 3,
                          "z1": main["z"] + main["d"] + 3 + max(6, main["d"]), "top": main["y"] + storey_h})
     if form.get("sails") or kind == "windmill":
-        features.append({"kind": "sails", "mass": main["id"], "side": "south"})
+        features.append({"kind": "sails", "mass": main["id"], "side": "south", "broad": 2})
     _structures(form, kind, rows, masses, main, main_row, openings, features, storey_h, bpm, conflicts, style)
     # a gallery and a lantern crown the tallest tower where the building has one beside its main
     # block (a lighthouse's keeper's house keeps its roof); one lantern a tower
@@ -895,12 +963,19 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         features.append({"kind": "lantern", "mass": top_m["id"], "h": max(2, storey_h // 2)})
     open_ids = {mm["id"] for mm in masses if mm.get("open")}
     openings = [o for o in openings if o["mass"] not in open_ids]          # posts have no windows
-    openings = _fit_openings(openings, masses, conflicts)
+    frame = "top" if style in LINTEL_STYLES else False      # a whole frame round each window drowns the wall
+    curved = {mm["id"] for mm in masses if mm.get("shape", "box") != "box"}
+    for o in openings:
+        if o["kind"] == "window":
+            o.setdefault("frame", frame)
+            if o["mass"] in curved:                         # a sill round a curve breaks into teeth
+                o["sill"] = False
+    openings = clear_of_clocks(_fit_openings(openings, masses, conflicts), features, masses)
     bp = {"format": "blueprint-1", "name": f"{style} {kind}", "materials": mats0, "masses": masses,
           "openings": openings, "features": features,
           "meta": {"style": style, "kind": kind, "blocks_per_m": round(bpm, 3), "storey_h": storey_h,
                    "size_m": [round(width_m, 1), round(depth_m, 1), round(total_h_m, 1)], "measured": bool(measure),
-                   "measured_height_used": height_used, "parts": len(rows), "row": row,
+                   "measured_height_used": height_used, "window_frame": frame, "parts": len(rows), "row": row,
                    "form_version": 3 if any("eave_m" in p or "width_m" in p for p in parts) else 2,
                    "conflicts": conflicts, "adjust": copy.deepcopy(adjust) if adjust else None}}
     if site:
@@ -988,7 +1063,24 @@ def _structures(form: dict, kind: str, rows: list, masses: list, main: dict, mai
         [mm for mm in masses if str(mm["id"]).startswith("tower")]
     top_m = max(towers_m, key=lambda mm: mm["y"] + mm["walls"], default=main)
     if form.get("clock"):
-        features.append({"kind": "clock", "mass": top_m["id"], "side": "south", "r": 2 if top_m["w"] >= 7 else 1})
+        features.append({"kind": "clock", "mass": top_m["id"], "side": "south", "r": max(1, min(4, top_m["w"] // 4 + (top_m["w"] in (5, 6, 7))))})
+    if form.get("belfry"):
+        _belfry(top_m if top_m is not main or kind in ("tower", "church", "temple") else None, openings, features,
+                storey_h, conflicts)
+    if form.get("tapered"):
+        tall = top_m if top_m["walls"] >= 2 * min(top_m["w"], top_m["d"]) else None
+        inset = min(round(min(tall["w"], tall["d"]) * 0.18), (min(tall["w"], tall["d"]) - 5) // 2) if tall else 0
+        if inset > 0 and tall.get("shape", "box") != "bowed" and not tall.get("open"):
+            tall.update(taper=inset, corner_trim=False)
+        else:
+            conflicts.append("walls leaning in asked: no part is tall and wide enough to narrow")
+    if form.get("sign") and kind in SIGN_KINDS and main_row["storeys"] >= 1:
+        # over the ground floor's openings, under the windows above
+        y = min(main_row["below"] + storey_h, main["walls"] - 1) - 1
+        w = max(3, round(main["w"] * 0.6))
+        if not any(f["kind"] in ("portico", "porch", "veranda") and f.get("mass") == main["id"] for f in features):
+            features.append({"kind": "sign", "mass": main["id"], "side": "south", "u": (main["w"] - w) // 2, "w": w,
+                             "y": max(3, y), "h": 1 if storey_h < 6 else 2})
     if form.get("cupola") and main["roof"]["type"] not in ("dome", "spire", "cone"):
         features.append({"kind": "lantern", "mass": main["id"], "h": max(3, storey_h // 2 + 1), "open": False,
                          "cap": "pyramid", "w": 5 if min(main["w"], main["d"]) >= 16 else 3, "on_roof": True})
@@ -1054,6 +1146,78 @@ def _structures(form: dict, kind: str, rows: list, masses: list, main: dict, mai
             features.append({"kind": "tank", "mass": main["id"], "r": 2, "h": 3, "y": 2, "legs": 4})
 
 
+def clear_of_clocks(openings: list, features: list, masses: list) -> list:
+    """The openings without the windows a clock's face takes the place of."""
+    by_id = {m["id"]: m for m in masses}
+    out = openings
+    for f in features:
+        if f["kind"] != "clock":
+            continue
+        m, r = by_id[f["mass"]], f["r"] + 1
+        t = f["t"] if f.get("t", -1) >= 0 else ((m["w"] if f["side"] in ("south", "north") else m["d"]) - 1) // 2
+        j = f["j"] if f.get("j", -1) >= 0 else m["walls"] - 3 - f["r"]
+        out = [o for o in out if not (o["kind"] == "window" and o["mass"] == f["mass"] and o["side"] == f["side"]
+                                      and o["u"] <= t + r and t - r < o["u"] + o["w"]
+                                      and o["y"] <= j + r and j - r < o["y"] + o["h"])]
+    return out
+
+
+def _belfry(tower: dict | None, openings: list, features: list, storey_h: int, conflicts: list) -> None:
+    """A bell tower's open top storey: arches through its four walls in place of its windows."""
+    h = min(max(3, storey_h - 1), 6)
+    if tower is None or min(tower["w"], tower["d"]) < 5 or tower["walls"] < h + 4:
+        conflicts.append("an open bell storey asked: no tower big enough for one")
+        return
+    y = tower["walls"] - h - 1
+    for f in features:                                     # its clock goes under the open storey
+        if f["kind"] == "clock" and f["mass"] == tower["id"] and y - 2 - 2 * f["r"] > 0:
+            f["j"] = y - 3 - f["r"]
+    openings[:] = [o for o in openings if not (o["mass"] == tower["id"] and o["y"] + o.get("h", 2) >= y)]
+    tower["floors"] = sorted({*(f for f in tower.get("floors") or [0] if f < y - 1), y - 1})
+    for side in ("south", "north", "east", "west"):
+        length = tower["w"] if side in ("south", "north") else tower["d"]
+        n = 2 if length >= 9 else 1
+        w = max(1, (length - 2 - (n - 1)) // n)
+        for u in _positions(n, min(w, 3), length):
+            openings.append({"mass": tower["id"], "side": side, "kind": "arch", "u": u, "y": y, "w": min(w, 3), "h": h,
+                             "frame": False})
+
+
+# a ground floor said to be of another material is built so when its pixels differ this much (L*a*b*)
+LOWER_WALL_STEP = 7.0
+
+
+# a window's height over its width, by what the photo's question answered
+WINDOW_TALL = {"low": 0.7, "normal": 1.7, "tall": 3.0}
+
+
+def _own_materials(mass: dict, p: dict, mats: dict, seen: dict, floors: list) -> None:
+    """A part's own walls and roof where its reading says they are not the building's: its wall
+    ("wall"), a different ground floor ("lower_wall", up to the first floor) and its roof's
+    colour ("roof_colour"), each matched to the photo's pixels of that part."""
+    own = {}
+    wall = p.get("wall") if isinstance(p.get("wall"), dict) else None
+    if wall:
+        own["wall"] = _wall_block(wall, seen.get("wall"), mats["wall"])
+    lower = p.get("lower_wall") if isinstance(p.get("lower_wall"), dict) else None
+    if lower and str(lower.get("material") or "none").lower() != "none":
+        block = _wall_block(lower, seen.get("lower"), mats["wall"])
+        rows = next((f for f in floors if f > 0), 0) or max(2, mass["walls"] // 3)
+        if seen.get("lower") and seen.get("wall") and math.dist(seen["lower"], seen["wall"]) < LOWER_WALL_STEP:
+            block = own.get("wall", mats["wall"])          # the photo's pixels show one wall
+        if block != own.get("wall", mats["wall"]) and rows < mass["walls"]:
+            mass["lower_wall"] = {"rows": rows, "block": block}
+    if p.get("roof_colour"):
+        own["roof"] = match(ROOFS, p["roof_colour"], seen.get("roof"), mats["roof"])
+        if own["roof"] != mats["roof"] and mats["roof_edge"] == mats["roof"]:
+            own["roof_edge"] = own["roof"]
+    if p.get("roof_colour") or seen.get("roof"):           # a tower's own dome or lantern cap
+        own["dome"] = match(DOMES, p.get("roof_colour"), seen.get("roof"), mats["dome"])
+    own = {k: v for k, v in own.items() if v != mats.get(k)}
+    if own:
+        mass["materials"] = dict(mass.get("materials") or {}, **own)
+
+
 def _cross_gable(mass: dict, at: str, i: int) -> dict | None:
     """A front gable on a part whose ridge runs along its front: a narrow mass a block proud of
     the front wall, as tall as the part's walls, under a gable roof running back, deep enough
@@ -1071,7 +1235,9 @@ def _cross_gable(mass: dict, at: str, i: int) -> dict | None:
     return {"id": f"x{i}", "x": mass["x"] + u, "z": mass["z"] + d - dz, "w": gw, "d": dz + 1, "y": mass["y"],
             "walls": mass["walls"], "storey_h": mass.get("storey_h", 5), "floors": list(mass.get("floors") or [0]),
             "plinth": mass.get("plinth", 0), "decor": list(mass.get("decor") or []),
+            "corner_trim": mass.get("corner_trim", True),
             **({"materials": dict(mass["materials"])} if mass.get("materials") else {}),
+            **({"lower_wall": dict(mass["lower_wall"])} if mass.get("lower_wall") else {}),
             "roof": {"type": "gable", "ridge": "z", "pitch": pg, "overhang": 1}}
 
 

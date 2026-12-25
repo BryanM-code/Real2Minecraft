@@ -1,5 +1,5 @@
-"""Pictures of a built blueprint: preview renders, and the views the checker compares with
-the photo.
+"""Pictures of a built blueprint: preview renders from any side (the views the checker compares
+with the photo are `camera.picture`'s).
 
 Blocks are drawn as shaded cubes (stairs, slabs, fences, panes and doors in their real
 shapes) by an orthographic camera at any yaw and pitch, in the game's colours
@@ -7,8 +7,6 @@ shapes) by an orthographic camera at any yaw and pitch, in the game's colours
 looks from the front right.
 
     render_views   preview PNGs from four sides
-    render_rgba    one view as an RGBA array (transparent background)
-    render_codes   which part or label drew each pixel of a view (same camera as render_rgba)
     finish         a view on the background, cropped to the build
 """
 from __future__ import annotations
@@ -19,7 +17,7 @@ from typing import Optional
 
 import numpy as np
 
-from .minecraft.colours import colour_rules, colour_table, game_colour
+from .minecraft.colours import colour_table, game_colour
 from .minecraft.schem import palette_grid
 
 # (yaw, pitch): yaw 0 looks at the front (south) side, negative yaw from the front right
@@ -45,76 +43,6 @@ def render_views(shape: np.ndarray, material: np.ndarray, out_dir, views=VIEWS, 
         im.save(path)
         paths.append(path)
     return paths
-
-
-def render_rgba(shape: np.ndarray, material: np.ndarray, yaw: float, pitch: float, size: int = 512) -> np.ndarray | None:
-    """One view of (shape, material) grids as an RGBA array (transparent background, not
-    cropped)."""
-    grid, names = palette_grid(shape, material)
-    blocks = np.ascontiguousarray(np.transpose(grid, (2, 0, 1)))
-    im = draw(blocks, names, game_colour, yaw=yaw, pitch=pitch, size=size)
-    return None if im is None else np.array(im.convert("RGBA"))
-
-
-# colours of a code view: hues 45 degrees or more apart, so the face shading and edge
-# blending (which keep the hue) still tell them apart; code 0 is drawn white
-CODE_HUES = (0, 45, 90, 135, 180, 225, 270, 315)
-
-
-def _hue_rgb(h: float) -> tuple:
-    import colorsys
-    return tuple(int(round(c * 255)) for c in colorsys.hsv_to_rgb(h / 360.0, 1.0, 1.0))
-
-
-def render_codes(shape: np.ndarray, material: np.ndarray, codes: np.ndarray, colour_of: dict, yaw: float,
-                 pitch: float, size: int = 512) -> np.ndarray | None:
-    """(H, W) ints: for each pixel of the view (same camera and frame as `render_rgba`),
-    the code (`codes`, an (X, Y, Z) grid of small ints) of the block drawn there, -1 for
-    none. `colour_of` gives each code a slot: None for white, 0-7 for a hue of CODE_HUES.
-    Blocks keep their shapes; only their colours change."""
-    grid, names = palette_grid(shape, material)                      # (Y, Z, X)
-    c = np.transpose(codes, (1, 2, 0)).astype(np.int64)
-    combined = grid.astype(np.int64) * 256 + c
-    uniq, inv = np.unique(combined, return_inverse=True)
-    new_names, rgb = [], {}
-    for u in uniq:
-        name, code = names[int(u // 256)], int(u % 256)
-        if name in ("minecraft:air", "") or u // 256 == 0:
-            new_names.append("minecraft:air")
-            continue
-        base = name.split(":", 1)[-1]
-        label = f"minecraft:r2mcode{code}_{base}"
-        slot = colour_of.get(code)
-        rgb[label.split("[")[0].split(":", 1)[1]] = (255, 255, 255) if slot is None else _hue_rgb(CODE_HUES[slot])
-        new_names.append(label)
-    new_grid = inv.reshape(grid.shape).astype(np.int32)
-    new_grid[grid == 0] = 0
-    if new_names[0] != "minecraft:air":                              # palette index 0 must be air
-        new_names = ["minecraft:air"] + new_names
-        new_grid = np.where(grid == 0, 0, new_grid + 1)
-
-    def coloured(state: str):
-        base = str(state).split("[")[0].split(":", 1)[-1]
-        return rgb.get(base) or colour_rules(state)
-    im = draw(np.ascontiguousarray(np.transpose(new_grid, (2, 0, 1))), new_names, coloured,
-              yaw=yaw, pitch=pitch, size=size)
-    if im is None:
-        return None
-    a = np.array(im.convert("RGBA")).astype(float)
-    out = np.full(a.shape[:2], -1, np.int32)
-    v = a[..., :3].max(-1)
-    lit = (a[..., 3] > 127) & (v > 25)
-    r, g, b = (a[..., k] / np.maximum(v, 1) for k in range(3))     # brightness divided out: hue and saturation
-    mn = np.minimum(np.minimum(r, g), b)
-    d = np.maximum(1.0 - mn, 1e-6)
-    hue = np.where(r >= 1.0, ((g - b) / d) % 6, np.where(g >= 1.0, (b - r) / d + 2, (r - g) / d + 4)) * 60
-    chroma = lit & (1.0 - mn > 0.35)
-    out[lit & ~chroma] = next((code for code, s in colour_of.items() if s is None), -1)
-    slot = np.round(hue / 45.0).astype(int) % 8
-    for code, s in colour_of.items():
-        if s is not None:
-            out[chroma & (slot == s)] = code
-    return out
 
 
 def render_blocks(blocks: np.ndarray, names: list, yaw: float, pitch: float, size: int = 900):
@@ -162,11 +90,8 @@ def draw(blocks: np.ndarray, names: list, colour_of, yaw: float = 45, pitch: flo
 SUPERSAMPLE = 2
 MIN_CELL_PX = 2                 # smallest cube edge, in supersampled pixels
 VIEW_FRAME_MARGIN = 1.03        # room round the build at its widest angle
-# Face shading: tops lit fully; sides by a fixed sun in the build's own coordinates, so a
-# face keeps its brightness however the camera turns.
-SHADE_TOP = 1.0
-LIGHT_DIR = (-0.92, 0.0, -0.39)
-SHADE_SIDE_BASE, SHADE_SIDE_RANGE = 0.635, 0.092
+# Face shading, the game's: tops lit fully, north and south faces 0.8, east and west 0.6, undersides 0.5
+SHADE = {(0, 1, 0): 1.0, (0, -1, 0): 0.5, (0, 0, 1): 0.8, (0, 0, -1): 0.8, (1, 0, 0): 0.6, (-1, 0, 0): 0.6}
 AIR_NAMES = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
 
 
@@ -285,16 +210,6 @@ def _fit_orbit_cell(w: int, h: int, l: int, pitch_deg: float, canvas: int) -> in
     spread = math.hypot(w, l) * VIEW_FRAME_MARGIN
     down = (h * abs(math.cos(pitch)) + spread * abs(math.sin(pitch))) * VIEW_FRAME_MARGIN
     return int(min(canvas / max(spread, 1), canvas / max(down, 1)))
-
-
-def _face_shade(normal) -> float:
-    """How lit one face of a cube is, under a sun fixed in the build's own coordinates."""
-    if normal == (0, 1, 0):
-        return SHADE_TOP
-    if normal == (0, -1, 0):
-        return SHADE_SIDE_BASE - 2 * SHADE_SIDE_RANGE      # the underside, seen from below
-    lit = sum(a * b for a, b in zip(normal, LIGHT_DIR))
-    return SHADE_SIDE_BASE + SHADE_SIDE_RANGE * lit
 
 
 _CUBE_BOX = ((0.0, 0.0, 0.0, 1.0, 1.0, 1.0),)
@@ -445,7 +360,7 @@ def _orbit_sprite(cell: int, right, down, near, boxes=_CUBE_BOX, grow=True):
         for normal, corners in _box_faces(box):
             if sum(n * a for n, a in zip(normal, near)) <= 0:
                 continue                                   # facing away from the camera
-            shades.append(_face_shade(normal))
+            shades.append(SHADE[normal])
             draw.polygon([(flatten(c)[0] + off_x, flatten(c)[1] + off_y) for c in corners],
                          fill=len(shades) - 1)
 

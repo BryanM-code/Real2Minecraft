@@ -189,7 +189,75 @@ def zone_colours(rgb: np.ndarray, mask: np.ndarray, frame, skip=None) -> dict:
     return out
 
 
-# colour words compose's tables know (`materials.pick`), at rough L*a*b*
+def part_colours(rgb: np.ndarray, mask: np.ndarray, parts: list, skip=None) -> dict:
+    """The photo's own colours, {"wall", "roof", "parts": {part number: {"wall", "lower", "roof"}}}
+    in L*a*b*: the building's columns shared out by the parts' widths, each part's rows by its walls'
+    height against its roof's (the form's metres); each zone's most common colour, `skip`
+    (windows) left out. A roof only where its slope faces the camera."""
+    import math
+    cols = np.flatnonzero(mask.any(0))
+    if len(cols) == 0:
+        return {}
+
+    def num(p, k, d=0.0):
+        try:
+            return float(p.get(k) or d)
+        except (TypeError, ValueError):
+            return d
+
+    def common(sel):
+        if sel.sum() < 60:
+            return None
+        pal = palette(lab_colours(rgb[sel]))
+        return pal["centres"][int(np.argmax(pal["weights"]))], int(sel.sum())
+    keep = mask & ~skip if skip is not None else mask
+    x0, x1 = int(cols[0]), int(cols[-1]) + 1
+    widths = [num(p, "width_m") for p in parts]
+    if not parts or not all(w > 0 for w in widths):
+        widths = [num(p, "share", 1.0) for p in parts] or [1.0]
+    total, at, zones, found = sum(widths), 0.0, {"wall": [], "roof": []}, {}
+    for i, w in enumerate(widths):
+        p = parts[i] if i < len(parts) else {}
+        a, b = x0 + (x1 - x0) * at / total, x0 + (x1 - x0) * (at + w) / total
+        at += w
+        inset = 0.08 * (b - a)
+        a, b = int(a + inset), max(int(a + inset) + 1, int(b - inset))
+        rows = np.flatnonzero(mask[:, a:b].any(1))
+        if len(rows) == 0:
+            continue
+        top, foot = int(rows[0]), int(rows[-1]) + 1
+        roof, seen = str(p.get("roof") or ""), (p.get("roof_seen") or {}).get("front_top")
+        slope = roof not in ("flat", "not_visible", "") and seen in (None, "eave", "both") and \
+            p.get("ridge") != "perpendicular" or roof in ("hip", "pyramid", "pagoda", "mansard", "hip_and_gable", "cone", "spire", "dome",
+                                                               "onion_dome")
+        eave = num(p, "eave_m", 3.0 * num(p, "storeys", 1.0))
+        rise = math.tan(math.radians(min(70.0, num(p, "pitch_deg", 35.0)))) * num(p, "depth_m", 8.0) / 2 if slope else 0
+        eave_row = top + int((foot - top) * rise / max(eave + rise, 1e-6))
+        out = {}
+        bands = {"wall": (eave_row + 0.12 * (foot - eave_row), foot - 0.08 * (foot - eave_row))}
+        n = max(1, int(num(p, "storeys", 1.0)))
+        if n > 1:
+            bands["lower"] = (foot - (foot - eave_row) / n * 0.85, foot - 0.03 * (foot - top))
+            bands["wall"] = (bands["wall"][0], foot - (foot - eave_row) / n)
+        if slope:
+            bands["roof"] = (top + 0.1 * (eave_row - top), eave_row - 0.15 * (eave_row - top))
+        for name, (r0, r1) in bands.items():
+            sel = np.zeros_like(keep)
+            sel[int(r0):int(r1), a:b] = True
+            c = common(sel & keep)
+            if c:
+                out[name] = c[0]
+                if name in zones:
+                    zones[name].append((c[1], c[0]))
+        found[i] = out
+    res = {"parts": found}
+    for name, got in zones.items():
+        if got:
+            res[name] = max(got)[1]                        # the biggest zone's
+    return res
+
+
+# colour words, for the log of what is off (`materials.pick`), at rough L*a*b*
 COLOUR_WORDS = {"white": (95, 0, 2), "cream": (88, 1, 14), "beige": (78, 3, 15), "yellow": (85, 0, 50),
                 "light grey": (78, 0, 1), "grey": (60, 0, 0), "dark": (30, 0, 0), "black": (12, 0, 0),
                 "brown": (40, 12, 22),

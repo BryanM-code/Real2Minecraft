@@ -1,21 +1,21 @@
-"""The evaluator's corrections, and only these. Each one changes the form or compose's
-`adjust` (`compose` turns both into blocks), so a correction can never ask the builder for
-something it cannot build. The vision model's critique is asked in this list's terms
-(`roof_menu`, `FEATURE_ON`, the styles and kinds) and its answers are mapped onto it
-(`from_critique`); the computer measures propose their own (`from_measures`). What the model
-asks for beyond the list, a correction that hits a limit (no roof steeper than 72 degrees),
-and one that changes no block are logged as capability gaps: the parts to build next.
+"""The loop's corrections, and only these. Each one changes the form or compose's `adjust`
+(`compose` turns both into blocks), so a correction can never ask the builder for something it
+cannot build. The photo's answers propose some (`from_check`, `with_looks`), the measures
+(`from_measures`) and what a build could not do (`from_conflicts`) the rest. A correction that
+hits a limit (no roof steeper than 72 degrees) and one that changes no block are logged.
 
 A state is {"form", "style", "kind", "adjust"}; an edit is {"op": ..., ...}. Corrections of one
 part (its height, depth, level, how far forward, its garage doors) say which: "part" is the
-form's part number, "shown" the number the critique saw it under.
+form's part number.
 """
 from __future__ import annotations
 
 import copy
+import math
 from collections import Counter
 
-from .compose import ROOF_KINDS, WALLS2, kind_of, style_of
+from .compose import ROOF_KINDS, kind_of, style_of
+from .materials import WALLS
 from .spec import wall_rows
 from .styles import KINDS, STYLES
 
@@ -35,36 +35,97 @@ FEATURE_ON = {"porch": "front", "portico": {"columns": 4, "pediment": True}, "ga
               "podium": {"storeys": 3}, "units": 4, "gables": "front", "deck": "side",
               "veranda": {"levels": 2, "wraparound": False}, "steps": "stoop", "clock": True, "corner_turrets": 2,
               "eaves": "deep", "fire_escapes": True, "roof_deck": True, "open_sides": True, "rose_window": True,
-              "tank": True, "jetty": True, "marquee": True, "glass_roof": True, "bell_gable": True, "cupola": True}
+              "tank": True, "jetty": True, "marquee": True, "glass_roof": True, "bell_gable": True, "cupola": True,
+              "sign": True, "cornice": True, "giant_columns": True, "belfry": True, "tapered": True,
+              "curved_gable": True, "curved_front": True}
 FEATURE_OFF = {"porch": "none", "portico": {"columns": 0}, "garage": {"doors": 0, "wall": "none"},
                "balconies": "none", "towers": {"count": 0}, "dome": {"size": "none"}, "tiers": [], "crown": "flat",
                "podium": {"storeys": 0}, "units": 1, "gables": "side", "deck": "none", "veranda": {"levels": 0},
                "steps": "none", "eaves": "normal"}
-# what the model may call a feature, as the list's name
-FEATURE_SYNONYMS = {"turret": "towers", "turrets": "towers", "tower": "towers", "steeple": "spire", "columns": "portico",
-                    "colonnade": "portico", "veranda": "porch", "verandah": "porch", "balcony": "balconies",
-                    "dormer": "dormers", "chimney": "chimneys", "bay_window": "bay_windows", "bay": "bay_windows",
-                    "skylight": "skylights", "minaret": "minarets", "setbacks": "tiers", "arches": "arcade",
-                    "garage_door": "garage", "garage_doors": "garage", "cupola": "cupola", "belvedere": "cupola",
-                    "smokestack": "smokestacks",
-                    "glass_facade": "curtain_wall", "crenellations": "battlements", "pinnacles": "crown",
-                    "row_of_houses": "units", "row": "units", "terrace": "units", "terraced_houses": "units",
-                    "stoop": "steps", "stairs": "steps", "staircase": "steps", "entrance_steps": "steps",
-                    "clock_face": "clock", "clocks": "clock", "corbelled_turrets": "corner_turrets",
-                    "widows_walk": "roof_deck", "roof_terrace": "roof_deck", "rooftop_terrace": "roof_deck",
-                    "fire_escape": "fire_escapes", "water_tank": "tank", "water_tower": "tank",
-                    "rose": "rose_window", "oculus": "rose_window", "round_window": "rose_window",
-                    "overhang": "eaves", "overhangs": "eaves", "deep_eaves": "eaves", "decking": "deck",
-                    "open_walls": "open_sides", "posts": "open_sides", "gallery_porch": "veranda",
-                    "two_storey_porch": "veranda", "walkways": "veranda", "jettied": "jetty",
-                    "overhanging_floors": "jetty", "jetties": "jetty", "espadana": "bell_gable", "belfry_wall": "bell_gable",
-                    "bell_wall": "bell_gable", "bell_tower_wall": "bell_gable"}
-
 
 def initial(read: dict) -> dict:
     """The state the local model's reading gives."""
-    return {"form": copy.deepcopy(read.get("form") or {}), "style": style_of(read.get("style")),
+    return {"form": with_looks(read.get("form") or {}, read.get("looks")), "style": style_of(read.get("style")),
             "kind": kind_of(read.get("kind")), "adjust": {}}
+
+
+# features the checklist (`vision.checklist`: yes or no about the photo, asked twice) may switch on, and off,
+# where the form says otherwise: those it was right about more often than the form on the labelled photos
+LOOK_ON = ("sign", "cornice", "giant_columns", "belfry", "tapered", "curved_gable", "curved_front", "garage", "steps",
+           "spire", "shutters", "canopy", "clock")
+LOOK_OFF = ("balconies", "chimneys", "fire_escapes", "pilasters", "veranda", "steps")
+
+
+def has_feature(form: dict, name: str) -> bool:
+    """Whether a form asks for a feature, in whichever way that feature is written."""
+    v = form.get(name)
+    if isinstance(v, dict):
+        return any(v.get(k) not in (None, 0, False, "none", "0") for k in ("columns", "doors", "count", "size", "storeys",
+                                                                            "levels"))
+    return v not in (None, False, 0, "none", "flat", "normal", "side", [])
+
+
+def with_looks(form: dict, looks: dict | None) -> dict:
+    """A form with what the photo's own questions say about each part (`vision.part_look`). The
+    form's wall, roof and trim stay the building's (its main wall was right on 89 of the 92 labelled
+    photos, the part questions' on 86); another part's, or a ground floor's, are kept on that part
+    where they are said to differ from the main block's. The checklist's features are switched on
+    and off (`LOOK_ON`, `LOOK_OFF`)."""
+    form = copy.deepcopy(form)
+    if not isinstance(looks, dict):
+        return form
+    parts = _parts(form)
+    seen = [q if isinstance(q, dict) else {} for q in looks.get("parts") or []]
+    seen += [{}] * (len(parts) - len(seen))
+    main = next((i for i, p in enumerate(parts) if p.get("part") == "main"), 0)
+    for key in ("wall", "roof_colour", "trim_colour"):
+        if seen[main].get(key) and not form.get(key):
+            form[key] = copy.deepcopy(seen[main][key])
+    # a vivid trim the part questions do not see is a stray one (a street sign's, a reflection's)
+    trim = seen[main].get("trim_colour")
+    if trim and trim != form["trim_colour"] and _vivid(form["trim_colour"]):
+        form.setdefault("shutter_colour", form["trim_colour"])       # or the shutters': those keep it
+        form["trim_colour"] = trim
+    for i, (p, q) in enumerate(zip(parts, seen)):
+        if i != main or form.get("units"):
+            if q.get("wall") and not _alike(q["wall"], form.get("wall") if form.get("units") else seen[main].get("wall")):
+                p["wall"] = dict(q["wall"])
+            if q.get("roof_colour") and q["roof_colour"] != (form.get("roof_colour") if form.get("units") else
+                                                             seen[main].get("roof_colour")):
+                p["roof_colour"] = q["roof_colour"]
+        if isinstance(q.get("ground_floor"), dict) and q["ground_floor"] != (q.get("wall") or form.get("wall")):
+            p["lower_wall"] = dict(q["ground_floor"])
+        if q.get("window_shape") and p.get("window_style") != "ribbon":
+            p["window_style"] = q["window_shape"]
+        if q.get("windows_in") == "bands" and p.get("window_style", "rect") == "rect":
+            p["window_style"] = "ribbon"
+        if q.get("window_height"):
+            p["window_height"] = q["window_height"]
+    if seen[main].get("columns") == "thick" and isinstance(form.get("portico"), dict):
+        form["portico"]["thick"] = True
+    for name, there in (looks.get("features") or {}).items():
+        if there and name in LOOK_ON and not has_feature(form, name):
+            form[name] = copy.deepcopy(FEATURE_ON.get(name, True))
+        elif there is False and name in LOOK_OFF and has_feature(form, name):
+            form[name] = copy.deepcopy(FEATURE_OFF.get(name, False))
+    return form
+
+
+def _vivid(colour) -> bool:
+    from .materials import word_lab
+    lab = word_lab(str(colour or ""))
+    return lab is not None and math.hypot(*lab[1:]) > 25
+
+
+def _alike(a: dict, b: dict | None) -> bool:
+    """Whether two readings of a wall are one wall in other light: the same material, in two
+    colours that are both pale or grey (a grey tower on a beige church is one stone)."""
+    if not isinstance(b, dict) or a.get("material") != b.get("material"):
+        return False
+    from .materials import word_lab
+    la, lb = (word_lab(str(w.get("colour") or "")) for w in (a, b))
+    return a == b or None in (la, lb) or not _vivid(a.get("colour")) and not _vivid(b.get("colour")) and \
+        abs(la[0] - lb[0]) < 35
 
 
 def _parts(form: dict) -> list:
@@ -83,7 +144,7 @@ def built_parts(bp: dict) -> list:
 
 
 def describe_state(state: dict, bp: dict) -> tuple:
-    """(text, numbers): the build as the critique sees it, its parts numbered 1, 2, ... left to
+    """(text, numbers): the build in words, its parts numbered 1, 2, ... left to
     right as drawn, and {shown number: part number}."""
     numbers, lines = {}, []
     form = state["form"]
@@ -125,22 +186,6 @@ def _is_on(name: str, v) -> bool:
         return float(v) > (1 if name == "units" else 0)
     except (TypeError, ValueError):
         return False
-
-
-def roof_menu() -> str:
-    return "|".join(ROOF_KINDS)
-
-
-def _roof_word(t) -> str:
-    """A roof type as the critique writes it ("onion dome", "barrel roof") in the builder's words."""
-    t = str(t or "").strip().lower().replace(" ", "_").replace("-", "_")
-    return t[:-5] if t.endswith("_roof") and t[:-5] in ROOF_KINDS else t
-
-
-def feature_menu() -> list:
-    """The features the critique may call missing or extra: the form's, a row of houses by
-    a plain name, and not "gables" (how a row's roofs meet the street, not a thing to add)."""
-    return ["row_of_houses" if f == "units" else f for f in FEATURE_ON if f != "gables"]
 
 
 def apply(state: dict, edit: dict, bp: dict | None = None) -> tuple:
@@ -297,7 +342,7 @@ def apply(state: dict, edit: dict, bp: dict | None = None) -> tuple:
         else:
             return state, f"invalid: no colour role {role!r}"
     elif op == "wall_material":
-        if edit.get("value") not in WALLS2:
+        if edit.get("value") not in WALLS:
             return state, f"invalid: no wall material {edit.get('value')!r}"
         wall = form["wall"] if isinstance(form.get("wall"), dict) else {}
         form["wall"] = dict(wall, material=edit["value"])
@@ -319,130 +364,6 @@ def label(edit: dict) -> str:
     keys = [k for k in ("part", "value", "delta", "factor", "name", "role", "on", "side", "wall", "front", "end")
             if k in edit]
     return edit["op"] + "(" + ", ".join(f"{k}={edit[k]}" for k in keys) + ")"
-
-
-def _feature_name(word) -> str | None:
-    w = str(word or "").lower().strip().replace(" ", "_").replace("-", "_")
-    w = FEATURE_SYNONYMS.get(w, w)
-    if w in FEATURE_ON:
-        return w
-    if w.endswith("s") and w[:-1] in FEATURE_ON:
-        return w[:-1]
-    return FEATURE_SYNONYMS.get(w.rstrip("s"))
-
-
-def from_critique(crit: dict, state: dict, numbers: dict) -> tuple:
-    """(edits, gaps) from the vision model's critique (`vision.critique`); `numbers` maps the
-    critique's part numbers to the form's (`describe_state`)."""
-    edits, gaps = [], []
-
-    def part(k):
-        try:
-            return numbers.get(int(k))
-        except (TypeError, ValueError):
-            return None
-    if crit.get("style_ok") is False:
-        s = style_of(crit.get("style"))
-        if s != state["style"] and s != "other":
-            edits.append({"op": "style", "value": s})
-    if crit.get("kind_ok") is False:
-        k = kind_of(crit.get("kind"))
-        if k != state["kind"] and k != "other":
-            edits.append({"op": "kind", "value": k})
-    prop = crit.get("proportions") if isinstance(crit.get("proportions"), dict) else {}
-    for axis, small, big in (("width", "too_narrow", "too_wide"), ("height", "too_low", "too_tall"),
-                             ("depth", "too_shallow", "too_deep")):
-        v = str(prop.get(axis, "ok")).lower()
-        # (not a storey more or less for "too low": the loop's three such corrections on the
-        # 50-photo run were all wrong against the photos' storey counts)
-        if v == small:
-            edits.append({"op": axis, "factor": 1.25})
-        elif v == big:
-            edits.append({"op": axis, "factor": 0.8})
-    for r in crit.get("parts") or []:                  # each part's size, level and garage doors
-        if not isinstance(r, dict):
-            continue
-        i = part(r.get("part"))
-        if i is None:
-            continue
-        shown = int(r["part"]) if str(r.get("part")).isdigit() else r.get("part")
-        for key, op, small, big, up, down in (("height", "part_height", "too_low", "too_tall", 1.25, 0.8),
-                                              ("depth", "part_depth", "too_shallow", "too_deep", 1.3, 0.77),
-                                              ("width", "share", "too_narrow", "too_wide", 1.25, 0.8)):
-            v = str(r.get(key) or "ok").lower()
-            if v in (small, big):
-                edits.append({"op": op, "part": i, "factor": up if v == small else down, "shown": shown})
-        for key, op, lower, higher in (("level", "part_level", "should_be_lower", "should_be_higher"),
-                                       ("forward", "part_forward", "should_go_back", "should_come_forward")):
-            v = str(r.get(key) or "ok").lower()
-            if v in (lower, higher):
-                edits.append({"op": op, "part": i, "delta": -2 if v == lower else 2, "shown": shown})
-        g = r.get("garage_doors")
-        fp = (state["form"].get("parts") or [{}])[i] if i < len(state["form"].get("parts") or []) else {}
-        had = int((fp.get("front") or {}).get("garage_doors") or 0) + int(fp.get("side_garage_doors") or 0)             if isinstance(fp, dict) and isinstance(fp.get("front") or {}, dict) else 0
-        if isinstance(g, (int, float)) and not isinstance(g, bool) and 0 <= g <= 6 and (g > 0 or had):
-            edits.append({"op": "garage_doors", "part": i, "value": int(g), "shown": shown})
-        t = _roof_word(r.get("roof_type"))
-        if r.get("roof_ok") is False or r.get("roof_type_ok") is False:
-            if t in ROOF_KINDS:
-                edits.append({"op": "roof", "part": i, "value": t})
-            elif t:
-                gaps.append(f"roof type {t!r} (part {r.get('part')})")
-    roofs = crit.get("roofs") or []
-    for r in [roofs] if isinstance(roofs, dict) else roofs:
-        if not isinstance(r, dict):
-            continue
-        i = part(r.get("part"))
-        if i is None:
-            continue
-        t = _roof_word(r.get("type"))
-        if r.get("type_ok") is False:
-            if t in ROOF_KINDS:
-                edits.append({"op": "roof", "part": i, "value": t})
-            elif t:
-                gaps.append(f"roof type {t!r} (part {r.get('part')})")
-    for key, on in (("missing", True), ("extra", False)):
-        words = crit.get(key) or []
-        if isinstance(words, str):                     # "porch, dormers" rather than a list
-            words = [w for w in words.split(",") if w.strip().lower() not in ("", "none")]
-        for word in words if isinstance(words, list) else []:
-            name = _feature_name(word)
-            if name:
-                edits.append({"op": "feature", "name": name, "on": on})
-            elif str(word).strip():
-                gaps.append(f"{'missing' if on else 'extra'} {str(word).strip()!r}")
-    if crit.get("mirrored") is True:
-        edits.append({"op": "mirror"})
-    extra_parts = crit.get("extra_parts") or []
-    for k in extra_parts if isinstance(extra_parts, list) else [extra_parts]:
-        i = part(k)
-        if i is not None and len({numbers[n] for n in numbers}) > 1:     # not the only part
-            edits.append({"op": "remove_part", "part": i})
-    side = str(crit.get("missing_part") or "none").lower()
-    if side in ("left", "right"):
-        edits.append({"op": "add_part", "role": "wing", "side": side, "storeys": 1})
-    garage = str(crit.get("garage") or "ok").lower()
-    if garage == "other_side":
-        wall = (state["form"].get("garage") or {}).get("wall") if isinstance(state["form"].get("garage"), dict) else None
-        edits.append({"op": "garage_wall", "value": {"left": "right", "right": "left"}[wall]} if wall in ("left", "right")
-                     else {"op": "mirror"})
-    elif garage == "missing":
-        edits.append({"op": "feature", "name": "garage", "on": True})
-    elif garage == "not_in_photo":
-        edits.append({"op": "feature", "name": "garage", "on": False})
-    w = str(crit.get("windows") or "ok").lower()
-    if w in ("too_few", "too_many"):
-        edits.append({"op": "windows", "delta": 1 if w == "too_few" else -1})
-    for role in ("wall", "roof"):
-        c = str(crit.get(f"{role}_colour") or "ok").strip().lower()
-        if c and c not in ("ok", "same", "correct", "none"):
-            edits.append({"op": "colour", "role": role, "value": c})
-    other = str(crit.get("other") or "").strip()
-    if other and other.lower() not in ("none", "nothing", "n/a", "-", "no"):
-        gaps.append(other[:200])
-    for e in edits:
-        e["why"] = "vision"
-    return edits, gaps
 
 
 ENDS = {"gable": "triangle", "cross_gable": "triangle", "gambrel": "triangle", "shed": "triangle", "hip": "slope",
@@ -688,13 +609,8 @@ def from_measures(diag: dict, state: dict, bp: dict) -> list:
                     min(cands, key=lambda im: len([o for o in bp["openings"] if o["mass"] == im[1]["id"]])))
             have = sum(1 for o in bp["openings"] if o["mass"] == m["id"] and o["kind"] == "garage")
             edits.append({"op": "garage_doors", "part": i, "value": have + n})
-    if diag.get("windows") in ("more", "fewer"):
-        edits.append({"op": "windows", "delta": -1 if diag["windows"] == "more" else 1})
     if diag.get("mirror_gain", 0) > 0.04:
         edits.append({"op": "mirror"})
-    for role in ("wall", "roof"):
-        if diag.get(f"{role}_colour"):
-            edits.append({"op": "colour", "role": role, "value": diag[f"{role}_colour"]})
     for e in edits:
         e["why"] = "measures"
     out, seen = [], set()

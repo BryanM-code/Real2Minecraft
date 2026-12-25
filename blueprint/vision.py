@@ -1,12 +1,9 @@
 """What the local vision model (`describe.load_model`) says about a photo beyond the form:
-where the main building is and which of its sides the photo shows (`locate`), its windows'
-and doors' boxes (`openings`), and, for the evaluator, what is wrong with a build against the
-photo (`critique`: the whole, and each part's size, level, roof and garage doors), the photo's
-own answers about each of the build's parts for the code to compare (`check`). Boxes come in
-the model's 0-1000 coordinates. Every
-answer is parsed into fixed choices; the critique offers only the roofs, features, styles and
-kinds the builder has (`edits`), and anything else goes in its "other" answer, which the
-evaluator logs as a capability gap.
+where the main building is and which of its sides the photo shows (`locate`), its windows' and
+doors' boxes (`openings`), each part's roof (`roof_question`) and looks (`part_look`), the
+features it has (`checklist`), and answers about each of a build's parts for the code to
+compare with the build (`check`). Every question is about the photo alone, and every answer is
+parsed into fixed choices. Boxes come in the model's 0-1000 coordinates.
 """
 from __future__ import annotations
 
@@ -24,41 +21,6 @@ behind it. Reply with JSON only:
 
 OPENINGS = """Locate every window, door and garage door on the main building's visible walls.
 Output JSON only: a list of {"bbox_2d": [x1, y1, x2, y2], "label": "window", "door" or "garage_door"}."""
-
-CRITIQUE = """Image 1 is a photo of a real building. Image 2 is a Minecraft build made from the photo, seen from
-about the same angle: blocky and simplified on purpose, on a plain background. Ignore the photo's trees, cars,
-people and surroundings and judge the building only.
-
-The build is:
-STATE
-
-Compare the build with the building in the photo. Reply with JSON only:
-{"resemblance": <0-10: how much the build looks like the building, overall>,
- "style_ok": true|false, "style": "<if wrong, the right one of: STYLES>",
- "kind_ok": true|false, "kind": "<if wrong, the right one of: KINDS>",
- "proportions": {"width": "ok|too_narrow|too_wide", "height": "ok|too_low|too_tall", "depth": "ok|too_shallow|too_deep"},
- "parts": [one entry per part of the build, against the same part of the building in the photo:
-           {"part": <its number>,
-            "height": "ok|too_low|too_tall" (its walls),
-            "width": "ok|too_narrow|too_wide",
-            "depth": "ok|too_shallow|too_deep",
-            "level": "ok|should_be_lower|should_be_higher" (its floor: a split level's lower part sits lower),
-            "forward": "ok|should_come_forward|should_go_back" (its front wall, against the other parts'),
-            "roof_ok": true|false, "roof_type": "<if wrong, the photo's: ROOFS>",
-            "pitch": "ok|steeper|flatter" (should its roof be steeper or flatter),
-            "garage_doors": <integer: how many garage doors the photo's part has>}],
- "extra_parts": [the numbers of the build's parts the building does not have],
- "missing_part": "none|left|right" (a wing or block the building has and the build lacks, on that side),
- "missing": [features the photo shows that the build lacks, from: FEATURES],
- "extra": [features the build has that the photo does not, from the same list],
- "mirrored": true|false (the build's parts are in the opposite left-to-right order from the photo's, e.g. its
-  garage or tower is on the other side),
- "garage": "ok|other_side|missing|not_in_photo|none" (the build's garage doors against the photo's; none: neither
-  has a garage),
- "windows": "ok|too_few|too_many",
- "wall_colour": "ok|<the photo's wall colour, a word or two>",
- "roof_colour": "ok|<the photo's roof colour>",
- "other": "<anything else clearly wrong that these answers cannot say, in a few words; empty if nothing>"}"""
 
 CHECK = """Look at the main building in this photo (ignore trees, cars and other buildings). Seen from the
 photo, it is made of these parts, left to right: PARTS.
@@ -258,6 +220,64 @@ def roof_yes(vlm, photo, which: str, key: str) -> bool | None:
     return {"yes": True, "no": False}.get(got.pop()) if len(got) == 1 else None
 
 
+# --- what each part looks like, and which features the building has ----------------------------------
+
+PART_LOOK = """Look at the building in this photo: WHICH. Answer about this part of the building only, from what you see.
+Reply with JSON only:
+{"wall": {"material": "brick|stone|stucco|wood_siding|timber_frame|logs|concrete|metal|glass", "colour": "<its colour as
+  painted or built, a word or two; not how the shade or the sun changes it>"} (most of its wall, above the ground floor),
+ "ground_floor": "same" or {"material": "<one of the same>", "colour": "<word>"} (only when the ground floor's wall is
+  clearly another material or colour than the wall above it),
+ "roof_colour": "<a word or two>|not_visible",
+ "trim_colour": "<the colour of its window frames, corner boards and edges>",
+ "window_shape": "rect|arched|lancet|curtain" (most of its windows: square-topped, round-topped, pointed, or a glass wall),
+ "window_height": "low|normal|tall" (tall: more than twice as high as wide),
+ "windows_in": "singles|pairs|threes|bands" (standing alone, side by side in twos or threes, or in long strips),
+ "columns": "none|thin|thick" (free-standing posts or columns in front of it)}"""
+LOOK_CHOICES = {"window_shape": ("rect", "arched", "lancet", "curtain"), "window_height": ("low", "normal", "tall"),
+                "windows_in": ("singles", "pairs", "threes", "bands"), "columns": ("none", "thin", "thick")}
+
+
+def part_look(vlm, photo, which: str) -> dict:
+    """What one part looks like (`PART_LOOK`): its wall and ground floor, colours, windows and columns;
+    an answer that is none of the choices is left out."""
+    from .materials import WALLS
+    js = parse_json(ask(*vlm, photo, PART_LOOK.replace("WHICH", which), 260)) or {}
+    out = {}
+    for key in ("wall", "ground_floor"):
+        v = js.get(key)
+        if isinstance(v, dict) and str(v.get("material") or "").lower() in WALLS:
+            out[key] = {"material": str(v["material"]).lower(), "colour": str(v.get("colour") or "").lower()}
+    for key in ("roof_colour", "trim_colour"):
+        v = str(js.get(key) or "").lower().strip()
+        if v and v not in ("not_visible", "not visible", "none", "n/a", "unknown"):
+            out[key] = v
+    for key, choices in LOOK_CHOICES.items():
+        v = str(js.get(key) or "").lower().strip()
+        if v in choices:
+            out[key] = v
+    return out
+
+
+CHECKLIST = """Look at the main building in this photo (ignore neighbouring buildings). For each thing below, say whether
+you can see it on this building. Say true only for what is plainly there.
+LIST
+Reply with JSON only, one ORDER for each name:
+{"NAME": ..., ...}"""
+
+
+def checklist(vlm, photo, names: dict) -> dict:
+    """{name: True | False} of `names` ({name: what it is}) the photo shows: asked twice, the list
+    and the choices the other way round the second time, and only what both askings agree on."""
+    got = []
+    for flip in (False, True):
+        items = list(names.items())[::-1 if flip else 1]
+        text = CHECKLIST.replace("LIST", "\n".join(f"- {k}: {v}" for k, v in items)).replace(
+            "ORDER", "false or true" if flip else "true or false").replace("NAME", items[0][0])
+        got.append(parse_json(ask(*vlm, photo, text, 40 + 11 * len(items))) or {})
+    return {k: got[0][k] for k in names if isinstance(got[0].get(k), bool) and got[0][k] is got[1].get(k)}
+
+
 def part_words(n: int, k: int, role: str = "wing") -> str:
     """How a question names part k (0 = leftmost) of n."""
     if n <= 1:
@@ -329,19 +349,3 @@ def part_view(photo, mask, parts: list, k: int, role: str, view: str = "full"):
         return im, "the whole building, inside the red box"
     return im, f"{_part_name(role)}, the part inside the red box ({_part_pos(n, k)} of the {n} parts it is made of)"
 
-
-def critique(vlm, photo, render, state_text: str) -> dict:
-    """The model's comparison of a build (render) with its photo, parsed (see CRITIQUE)."""
-    from .edits import feature_menu, roof_menu
-    from .styles import KINDS, STYLES
-    prompt = (CRITIQUE.replace("STATE", state_text).replace("STYLES", ", ".join(k for k in STYLES if k != "other"))
-              .replace("KINDS", ", ".join(k for k in KINDS if k != "other")).replace("ROOFS", roof_menu())
-              .replace("FEATURES", ", ".join(feature_menu())))
-    text = ask(*vlm, [_small(photo), _small(render)], prompt, 1100)
-    js = parse_json(text) or {}
-    js["text"] = text
-    try:
-        js["resemblance"] = max(0.0, min(10.0, float(js.get("resemblance"))))
-    except (TypeError, ValueError):
-        js["resemblance"] = None
-    return js

@@ -534,24 +534,6 @@ class Edits(unittest.TestCase):
         self.assertEqual([p["part"] for p in s["form"]["parts"]], ["main", "wing"])
         self.assertTrue(apply(s0, {"op": "roof", "part": 0, "value": "onion"})[1].startswith("invalid"))
 
-    def test_critique_becomes_edits_and_gaps(self):
-        from blueprint.edits import from_critique
-        crit = {"style_ok": False, "style": "Tudor", "kind_ok": True, "proportions": {"width": "too_narrow"},
-                "roofs": [{"part": 1, "type_ok": False, "type": "gambrel"}, {"part": 2, "pitch": "steeper"},
-                          {"part": 1, "type_ok": False, "type": "onion dome"}],
-                "missing": ["turret", "clock face"], "extra": ["balcony"], "mirrored": True, "windows": "too_few",
-                "wall_colour": "pale yellow", "roof_colour": "ok", "other": "the roof should curve"}
-        edits, gaps = from_critique(crit, self.state(), {1: 1, 2: 0})          # shown mirrored
-        names = {(e["op"], e.get("part"), e.get("value"), e.get("name")) for e in edits}
-        for want in (("style", None, "tudor", None), ("width", None, None, None), ("roof", 1, "gambrel", None),
-                     ("roof", 1, "onion_dome", None), ("feature", None, None, "towers"),
-                     ("feature", None, None, "clock"), ("feature", None, None, "balconies"),
-                     ("mirror", None, None, None), ("windows", None, None, None), ("colour", None, "pale yellow", None)):
-            self.assertIn(want, names)
-        self.assertFalse([e for e in edits if e["op"] == "pitch"])    # a roof's pitch is the roof pass's
-        self.assertEqual(gaps, ["the roof should curve"])  # the onion dome and the clock face are built now
-        self.assertTrue(all(e["why"] == "vision" for e in edits))
-
 
 class Vision(unittest.TestCase):
     def test_boxes_survive_a_cut_off_answer(self):
@@ -560,38 +542,155 @@ class Vision(unittest.TestCase):
                 '"label": "door"}, {"bbox_2d": [80, 20, 9')
         self.assertEqual([b["label"] for b in boxes(text)], ["window", "door"])
 
-    def test_camera_side_from_the_model(self):
-        from blueprint.refine import camera
-        m = {"camera_yaw_deg": 44.0, "camera_pitch_deg": 20.0}
-        self.assertEqual(camera({"locate": {"side": "right"}}, m), (-44.0, 20.0))
-        self.assertEqual(camera({"locate": {"side": "left"}}, m), (44.0, 20.0))
-        self.assertEqual(camera({"locate": {"side": "none"}}, None), (0.0, 12.0))
 
-    def test_undo_when_the_next_critique_contradicts(self):
-        from blueprint.refine import _contradicts, _kept
-        porch = {"op": "feature", "name": "porch", "on": True}
-        self.assertTrue(_contradicts({"extra": ["veranda"]}, porch))           # a synonym counts
-        self.assertFalse(_contradicts({"extra": ["dormers"], "missing": ["porch"]}, porch))
-        self.assertTrue(_contradicts({"roofs": [{"part": 1, "pitch": "flatter"}]}, {"op": "pitch", "part": 0, "delta": 1}))
-        self.assertTrue(_contradicts({"mirrored": True}, {"op": "mirror"}))
-        self.assertFalse(_contradicts({"mirrored": True}, {"op": "width", "factor": 1.2}))
-        hist = [{"accepted": "a"}, {"accepted": "b"}, {"reverted": "b"}, {"accepted": "c"}]
-        self.assertEqual(_kept(hist), ["a", "c"])
+class PhotoCamera(unittest.TestCase):
+    """Builds drawn from where the photo was taken."""
 
-    def test_a_correction_is_checked_by_critiquing_it(self):
-        from blueprint.refine import _verify
-        porch = {"op": "feature", "name": "porch", "on": True, "why": "vision"}
-        before = {"resemblance": 6, "missing": ["porch"]}
-        self.assertEqual(_verify(porch, before, {"resemblance": 6, "missing": []}, 0.0), "kept")
-        self.assertEqual(_verify(porch, before, {"resemblance": 7, "missing": ["porch"]}, 0.0), "complaint still there")
-        self.assertEqual(_verify(porch, before, {"resemblance": 6, "extra": ["porch"]}, 0.0), "contradicted")
-        self.assertTrue(_verify(porch, before, {"resemblance": 4}, 0.0).startswith("rated lower"))
-        mirror = {"op": "mirror", "why": "measures"}                        # theirs: the model must like it more
-        self.assertEqual(_verify(mirror, {"resemblance": 6}, {"resemblance": 6}, 0.2), "not rated higher")
-        self.assertEqual(_verify(mirror, {"resemblance": 6}, {"resemblance": 7}, 0.0), "kept")
-        pitch = {"op": "pitch", "part": 0, "delta": 1, "why": "measures"}
-        self.assertEqual(_verify(pitch, {"resemblance": 6}, {"resemblance": 6}, 0.06), "kept")
-        self.assertEqual(_verify(pitch, {"resemblance": 6}, {"resemblance": 6}, 0.01), "too small a gain")
+    def test_the_side_is_the_models_and_the_rest_is_measured(self):
+        from blueprint.camera import from_measure
+        m = {"width_m": 10.0, "height_m": 6.0, "distance_m": 20.0, "camera_yaw_deg": 44.0, "camera_pitch_deg": 0.0}
+        right, left = from_measure("right", m), from_measure("left", m)
+        self.assertEqual((right["yaw"], left["yaw"], from_measure("none", m)["yaw"]), (-44.0, 44.0, 0.0))
+        self.assertAlmostEqual(right["dist"], 2.0)
+        self.assertAlmostEqual(right["eye"], 0.3)                      # level with the building's middle
+        low = from_measure("right", dict(m, camera_pitch_deg=-30.0))    # a view up from the street
+        self.assertGreater(low["eye"], 0.0)                             # is never from under the ground
+
+    def test_a_picture_shows_whose_blocks_and_what(self):
+        from blueprint.build import LABELS
+        from blueprint.camera import picture
+        bp = house()
+        bp["openings"] = [{"mass": "main", "side": "south", "kind": "window", "u": 2, "y": 1, "w": 3, "h": 2}]
+        b = build(bp)
+        pic = picture(b, {"yaw": 0.0, "eye": 0.2, "dist": 2.0, "tilt": 0.0}, 128)
+        seen = {LABELS[k] for k in np.unique(pic["labels"]) if k >= 0}
+        self.assertTrue({"wall", "window", "roof"} <= seen)
+        self.assertNotIn("floor", seen - {"floor"})
+        self.assertEqual(set(np.unique(pic["parts"])) - {-1, 0}, {1})
+        rows = np.flatnonzero((pic["rgba"][..., 3] > 0).any(1))
+        glass = np.flatnonzero((pic["labels"] == LABELS.index("window")).any(1))
+        self.assertGreater(glass.min(), rows.min())                     # the window under the roof
+
+    def test_the_fit_finds_the_camera_a_picture_was_taken_from(self):
+        from blueprint.camera import LEEWAY, fit, picture
+        from blueprint.score import facts, frame_of
+        b = build(house())
+        true = {"yaw": -38.0, "eye": 0.5, "dist": 1.6, "tilt": 0.5}
+        rgba = picture(b, true, 256)["rgba"]
+        mask = rgba[..., 3] > 0
+        start = dict(true, yaw=-28.0, eye=0.3)
+        cam, like = fit(b["shape"] > 0, facts(rgba[..., :3], mask, frame_of(mask)), start)
+        self.assertGreater(like, 0.9)
+        self.assertLessEqual(abs(cam["yaw"] - true["yaw"]), LEEWAY["yaw"])       # and it stays near its start
+
+
+class Judging(unittest.TestCase):
+    def test_a_correction_is_judged_by_what_it_should_move(self):
+        from blueprint.refine import own_gain
+        before = {"scores": {"outline": (0.6, 0), "windows": (0.2, 0), "garages": (0.0, 0)}}
+        after = {"scores": {"outline": (0.7, 0), "windows": (0.0, 0), "garages": (1.0, 0)}}
+        self.assertAlmostEqual(own_gain({"op": "height"}, before, after), 0.1)          # not for its windows
+        self.assertAlmostEqual(own_gain({"op": "garage_doors"}, before, after), 1.0)
+        self.assertAlmostEqual(own_gain({"op": "windows"}, before, after), -0.2)
+
+
+class Colours(unittest.TestCase):
+    """Colour words and the photo's own colours -> blocks."""
+
+    def test_shade_does_not_change_what_a_colour_is_called(self):
+        from blueprint.materials import WALLS, match
+        self.assertEqual(match(WALLS["wood_siding"], "white", (18, -2, -4)), "smooth_quartz")       # in shade
+        self.assertEqual(match(WALLS["wood_siding"], "green", (28, 0, -5)), "green_terracotta")
+        self.assertEqual(match(WALLS["brick"], "red brick", (23, 5, 0)), "bricks")
+
+    def test_the_photo_picks_the_shade(self):
+        from blueprint.materials import colour_target
+        pale, strong = colour_target("yellow", (85, 3, 24)), colour_target("yellow", (75, 6, 55))
+        self.assertLess(pale[2], strong[2])
+        self.assertEqual(colour_target("", None), None)
+
+    def test_parts_keep_their_own_walls(self):
+        from blueprint.compose import compose
+        bp = compose({"wall": {"material": "wood_siding", "colour": "white"}, "roof_colour": "grey", "parts": [
+            {"part": "main", "storeys": 2, "lower_wall": {"material": "brick", "colour": "red"}},
+            {"part": "wing", "storeys": 1, "wall": {"material": "stone", "colour": "grey"}, "roof_colour": "red"}]},
+            "suburban", "house")
+        main, wing = bp["masses"][:2]
+        self.assertEqual(main["lower_wall"], {"rows": main["storey_h"], "block": "bricks"})
+        self.assertNotIn("wall", main.get("materials") or {})
+        self.assertNotEqual(wing["materials"]["wall"], bp["materials"]["wall"])
+        self.assertNotEqual(wing["materials"]["roof"], bp["materials"]["roof"])
+        b = build(bp)
+        z = main["z"] + main["d"] - 1
+        self.assertEqual(at(b, main["x"] + 1, main["y"] + 1, z)[1], "bricks")
+        self.assertEqual(at(b, main["x"] + 1, main["y"] + main["walls"] - 1, z)[1], bp["materials"]["wall"])
+
+
+class PhotoShapes(unittest.TestCase):
+    """Shapes a photo's features ask for: leaning walls, curved fronts and gables, bell storeys,
+    cornices, signs, thick columns."""
+
+    def made(self, form, style="other", kind="house"):
+        from blueprint.compose import compose
+        bp = compose(form, style, kind)
+        b = build(bp)
+        self.assertEqual(b["warnings"], [])
+        return bp, b
+
+    def test_a_tapered_tower_narrows(self):
+        from blueprint.build import footprint
+        bp, _ = self.made({"tapered": True, "parts": [{"part": "tower", "shape": "round", "storeys": 6, "roof": "dome"}]},
+                          kind="lighthouse")
+        m = bp["masses"][0]
+        rows = [len(footprint(m, j)) for j in range(m["walls"])]
+        self.assertEqual(rows, sorted(rows, reverse=True))
+        self.assertLess(rows[-1], rows[0])
+
+    def test_a_curved_front_bows_out(self):
+        from blueprint.build import _along
+        bp, _ = self.made({"curved_front": True, "parts": [{"part": "main", "storeys": 3, "roof": "flat"}]})
+        m = bp["masses"][0]
+        self.assertEqual(m["shape"], "bowed")
+        self.assertGreater(_along(m, "south", m["w"] // 2, 1)[1], _along(m, "south", 0, 1)[1])
+        bp, _ = self.made({"curved_front": True, "parts": [{"part": "main", "storeys": 2, "roof": "gable"}]})
+        self.assertIn("curved front", " ".join(bp["meta"]["conflicts"]))
+
+    def test_a_bell_storey_is_open(self):
+        bp, _ = self.made({"belfry": True, "parts": [{"part": "main", "storeys": 2, "roof": "gable"},
+                                                     {"part": "tower", "storeys": 5, "roof": "pyramid", "share": 30}]},
+                          "romanesque", "church")
+        arches = [o for o in bp["openings"] if o["kind"] == "arch"]
+        self.assertEqual({o["side"] for o in arches}, {"south", "north", "east", "west"})
+        self.assertEqual({o["mass"] for o in arches}, {"p1"})
+
+    def test_cornice_sign_columns_and_gable(self):
+        flat = {"parts": [{"part": "main", "storeys": 2, "roof": "flat", "windows_across": 4, "front": {"door": True}}]}
+        bp, _ = self.made(dict(flat, cornice=True, sign=True), kind="shop")
+        self.assertIn("cornice", bp["masses"][0]["decor"])
+        self.assertIn("sign", [f["kind"] for f in bp["features"]])
+        bp, _ = self.made(dict(flat, giant_columns=True, portico={"columns": 4, "pediment": True}), "neoclassical",
+                          "government")
+        self.assertEqual([f["thick"] for f in bp["features"] if f["kind"] == "portico"], [2])
+        bp, _ = self.made({"curved_gable": True, "parts": [{"part": "main", "storeys": 3, "roof": "gable",
+                                                            "ridge": "perpendicular"}]}, "dutch", "townhouse")
+        self.assertEqual(bp["masses"][0]["roof"]["gable_end"], "curved")
+
+    def test_looks_go_to_their_parts(self):
+        from blueprint.edits import with_looks
+        form = {"wall": {"material": "brick", "colour": "red"}, "parts": [{"part": "main"}, {"part": "wing"}]}
+        looks = {"parts": [{"wall": {"material": "brick", "colour": "brown"}, "trim_colour": "white", "columns": "none",
+                            "ground_floor": {"material": "stone", "colour": "grey"}, "window_shape": "arched"},
+                           {"wall": {"material": "stucco", "colour": "white"}, "roof_colour": "red"}],
+                 "features": {"cornice": True, "tapered": False}}
+        got = with_looks(form, looks)
+        self.assertEqual((got["wall"]["colour"], got["trim_colour"]), ("red", "white"))   # the form's wall stands
+        self.assertEqual(got["parts"][0]["lower_wall"]["material"], "stone")
+        self.assertNotIn("wall", got["parts"][0])
+        self.assertEqual((got["parts"][1]["wall"]["material"], got["parts"][1]["roof_colour"]), ("stucco", "red"))
+        self.assertEqual(got["parts"][0]["window_style"], "arched")
+        self.assertTrue(got["cornice"])
+        self.assertNotIn("tapered", got)
+        self.assertEqual(with_looks(form, None), form)
 
 
 class PerPart(unittest.TestCase):
@@ -713,8 +812,49 @@ class Placement(unittest.TestCase):
         load(bp)
 
 
+class SeenOpenings(unittest.TestCase):
+    """The photo's boxes put on the walls they cover, through the photo's camera."""
+
+    def seen(self, openings, cam, roof="flat", **mass):
+        from blueprint.camera import picture
+        from blueprint.score import build_facts
+        bp = house()
+        bp["masses"][0].update(roof={"type": roof, "ridge": "z"}, **mass)
+        bp["features"] = []
+        empty = dict(bp, openings=[])
+        bp["openings"] = openings
+        pic = picture(build(bp), cam, 400)
+        found = build_facts(pic["rgba"], pic["labels"])["openings"]
+        return empty, [{"label": k, "box": b} for k, bs in found.items() for b in bs]
+
+    def test_boxes_land_on_the_wall_they_cover(self):
+        from blueprint.facade import place_openings
+        cam = {"yaw": -40.0, "eye": 0.15, "dist": 2.0, "tilt": 0.5}
+        want = [{"mass": "main", "side": s, "kind": "window", "u": 3, "y": 1, "w": 2, "h": 3, "frame": False, "sill": False}
+                for s in ("south", "east")]
+        bp, boxes = self.seen(want, cam)
+        self.assertEqual(len(boxes), 2)
+        got, _ = place_openings(bp, boxes, cam, "right")
+        self.assertEqual({o["side"] for o in got["openings"]}, {"south", "east"})
+        for o in got["openings"]:
+            self.assertLessEqual(abs(o["u"] - 3), 1, o)
+            self.assertLessEqual(abs(o["w"] - 2), 1, o)
+        load(got)
+
+    def test_a_window_in_a_gable_stays_in_it(self):
+        from blueprint.build import LABELS
+        from blueprint.facade import place_openings
+        cam = {"yaw": 0.0, "eye": 0.2, "dist": 2.5, "tilt": 0.0}
+        bp, _ = self.seen([], cam, "gable")
+        m = load(bp)["masses"][0]
+        got, notes = place_openings(bp, [{"label": "window", "box": [0.46, 0.3, 0.54, 0.42]}], cam)
+        self.assertEqual(len(got["openings"]), 1, notes)
+        self.assertGreaterEqual(got["openings"][0]["y"], m.get("walls") or m["storeys"] * m["storey_h"])
+        self.assertTrue((build(got)["labels"] == LABELS.index("window")).any())
+
+
 class PartEdits(unittest.TestCase):
-    """The loop's corrections of one part, and the critique's answers that ask for them."""
+    """The loop's corrections of one part."""
 
     def state(self):
         from blueprint.edits import initial
@@ -751,18 +891,6 @@ class PartEdits(unittest.TestCase):
         self.assertTrue(widen and widen[0]["factor"] > 1 and widen[0]["why"] == "conflict")
         s1, _ = apply(s0, widen[0])
         self.assertGreater(compose(s1["form"], s1["style"], s1["kind"])["masses"][1]["w"], bp["masses"][1]["w"])
-
-    def test_part_answers_become_part_edits(self):
-        from blueprint.edits import from_critique
-        crit = {"parts": [{"part": 1, "height": "ok", "level": "ok", "roof_ok": True},
-                          {"part": 2, "height": "too_tall", "level": "should_be_lower", "depth": "too_shallow",
-                           "roof_ok": False, "roof_type": "gable", "pitch": "flatter", "garage_doors": 2}]}
-        edits, gaps = from_critique(crit, self.state(), {1: 0, 2: 1})
-        got = {(e["op"], e.get("part"), e.get("shown")) for e in edits}
-        for want in (("part_height", 1, 2), ("part_level", 1, 2), ("part_depth", 1, 2), ("garage_doors", 1, 2),
-                     ("roof", 1, None)):
-            self.assertIn(want, got)
-        self.assertNotIn(("pitch", 1, None), got)
 
 
 class Check(unittest.TestCase):
@@ -1286,7 +1414,7 @@ class ComposeStructures(unittest.TestCase):
     def test_pink_walls_and_coloured_trim(self):
         from blueprint.compose import palette
         mats = palette({"wall": {"material": "stucco", "colour": "pink"}, "trim_colour": "blue"}, "mediterranean")
-        self.assertEqual((mats["wall"], mats["trim"]), ("white_terracotta", "warped_planks"))
+        self.assertEqual((mats["wall"], mats["trim"]), ("white_terracotta", "light_blue_concrete"))
         self.assertEqual(mats["shutter"], "warped_planks")                    # blue shutters
         mats = palette({"wall": {"material": "wood_siding", "colour": "pink"}, "trim_colour": "gold"}, "victorian")
         self.assertEqual((mats["wall"], mats["trim"]), ("cherry_planks", "yellow_terracotta"))
@@ -1338,3 +1466,138 @@ class ComposeStructures(unittest.TestCase):
                           {"part": "tower", "storeys": 5, "roof": "flat", "roof_seen": {"tower_top": "onion"}}]}
         r = self.compose(form, "baroque", "church")["masses"][1]["roof"]
         self.assertEqual((r["type"], r["profile"]), ("dome", "onion"))
+
+
+class Drawing(unittest.TestCase):
+    """The outlines traced on a photo: cleaned up, and put on a build through its camera."""
+    CAM = {"yaw": 0.0, "eye": 0.15, "dist": 2.5, "tilt": 0.5}
+
+    def bp(self, w=21, storeys=2, **more):
+        return load({"materials": {"wall": "smooth_quartz"},
+                     "masses": [{"id": "main", "x": 0, "z": 0, "w": w, "d": 11, "y": 0, "storeys": storeys, "storey_h": 5,
+                                 "roof": {"type": "gable", "ridge": "x", "pitch": 0.5, "overhang": 1}}], **more})
+
+    def item(self, bp, kind, u0, u1, j0, j1, **more):
+        """An outline that covers u0-u1, rows j0-j1 of the front wall."""
+        from blueprint.facade import _on_plane, _rays
+        b, m = build(bp), bp["masses"][0]
+        ray = _rays([[0.0, 0.0, 1.0, 1.0]], b, self.CAM)[0]
+        at = lambda s, t: _on_plane(ray(s, t), m, "south")       # noqa: E731
+        (a0, r0), (a1, _), (_, r1) = at(0, 0)[:2], at(1, 0)[:2], at(0, 1)[:2]
+        s = [(u - a0) / (a1 - a0) for u in (u0, u1)]
+        t = [(j - r0) / (r1 - r0) for j in (j1, j0)]
+        return {"kind": kind, "box": [s[0], t[0], s[1], t[1]], "colour": "", "lab": None, **more}
+
+    def test_what_cannot_be_true_is_left_out(self):
+        from blueprint.drawing import settle
+        rgb, mask = np.full((100, 100, 3), 200, np.uint8), np.zeros((100, 100), bool)
+        mask[20:90, 10:90] = True
+        raw = {"walls": [{"box": [100, 200, 900, 900], "label": "wood siding, white, main wall"},
+                         {"box": [400, 600, 500, 900], "label": "wood siding, white, door"}],      # the door itself
+               "roofs": [], "ground": [{"box": [0, 900, 1000, 1000], "label": "lawn, green"}],
+               "details": [{"box": [180, 400, 200, 500], "label": "shutter, black"},              # beside the window
+                           {"box": [700, 400, 720, 500], "label": "shutter, black"}]}             # beside nothing
+        got = settle(raw, [{"label": "window", "box": [205, 400, 300, 500]}, {"label": "door", "box": [400, 600, 500, 900]}],
+                     rgb, mask)["items"]
+        self.assertEqual(sorted(i["kind"] for i in got), ["lawn", "shutter", "wall"])
+
+    def test_a_patch_of_brick_goes_where_it_is_drawn(self):
+        from blueprint.front import draw_on
+        bp = self.bp()
+        whole = self.item(bp, "wall", 0, 21, 0, 10, material="wood_siding", colour="white", lab=[88, 0, 2])
+        patch = self.item(bp, "wall", 12, 18, 0, 5, material="brick", colour="red", lab=[40, 25, 18])
+        got = build(draw_on(bp, [whole, patch], self.CAM)[0])
+        self.assertIn("brick", cell(got, 15, 3, 10)[1])
+        self.assertNotIn("brick", cell(got, 5, 3, 10)[1])
+        self.assertNotIn("brick", cell(got, 15, 8, 10)[1])
+
+    def test_shutters_only_where_drawn_and_a_pair_has_outer_ones(self):
+        from blueprint.front import draw_on
+        win = [{"mass": "main", "side": "south", "kind": "window", "u": u, "y": 6, "w": w, "h": 3}
+               for u, w in ((3, 2), (6, 2), (12, 2), (16, 2))]
+        bp = self.bp(openings=win)
+        drawn = [self.item(bp, "shutter", 2, 3, 6, 9, colour="black"), self.item(bp, "shutter", 8, 9, 6, 9, colour="black")]
+        got = {o["u"]: o["shutters"] for o in draw_on(bp, drawn, self.CAM)[0]["openings"]}
+        self.assertEqual(got, {3: "left", 6: "right", 12: False, 16: False})
+
+    def test_a_drawn_gable_is_added_once(self):
+        from blueprint.front import add_gables
+        bp = self.bp()
+        gable = self.item(bp, "gable", 5, 14, 10, 14)
+        more, n = add_gables(bp, [gable], self.CAM)
+        self.assertEqual((n, len(more["masses"])), (1, 2))
+        build(more)
+        self.assertEqual(add_gables(more, [gable], self.CAM)[1], 0)
+
+    def test_a_porch_keeps_its_posts_unless_a_small_one_is_drawn(self):
+        from blueprint.front import draw_on
+        bp = self.bp(features=[{"kind": "porch", "mass": "main", "side": "south", "u": 0, "w": 21, "depth": 3, "height": 5}])
+        porch = lambda *items: [f for f in draw_on(bp, list(items), self.CAM)[0]["features"] if f["kind"] == "porch"]  # noqa: E731
+        wide, = porch(self.item(bp, "porch_roof", 1, 20, 5, 6))
+        self.assertGreaterEqual(wide["w"], 17)
+        self.assertTrue(wide.get("deck", True))
+        small, = porch(self.item(bp, "porch_roof", 8, 13, 5, 6))
+        self.assertLessEqual(small["w"], 6)
+        self.assertTrue(small.get("deck", True))
+
+    def test_no_gable_over_an_entrance_that_has_one_or_small_on_a_flat_roof(self):
+        from blueprint.front import add_gables
+        bp = self.bp(features=[{"kind": "portico", "mass": "main", "side": "south", "u": 5, "w": 9, "depth": 3, "height": 9}])
+        self.assertEqual(add_gables(bp, [self.item(bp, "gable", 5, 14, 10, 14)], self.CAM)[1], 0)
+        flat = self.bp()
+        flat["masses"][0]["roof"] = {"type": "flat"}
+        flat = load(flat)
+        self.assertEqual(add_gables(flat, [self.item(flat, "gable", 5, 12, 10, 13)], self.CAM)[1], 0)
+
+    def test_the_colour_of_a_wall_in_glare_and_of_brick_called_brick(self):
+        from blueprint.front import _block
+        from blueprint.materials import block_lab
+        pink = block_lab(_block([{"material": "wood_siding", "colour": "pink"}], {"lab": [88, 1.3, 5]}, None, "stone"))
+        self.assertGreater(pink[1], 8)
+        yellow = block_lab(_block([{"material": "brick", "colour": "brick"}], {"lab": [74, 8, 33]}, None, "stone"))
+        self.assertGreater(yellow[0], 60)
+        self.assertGreater(yellow[2], yellow[1] + 8)
+
+    def test_outlines_that_do_harm_are_left_out(self):
+        from unittest import mock
+        from blueprint import refine
+        ctx = {"items": [{"kind": "wall"}, {"kind": "post"}, {"kind": "lawn"}]}
+        score = lambda state, c: {"scores": {"total": 1}, "state": state,       # noqa: E731
+                                  "measured": 0.5 - 0.1 * any(i["kind"] == "post" for i in c["items"])}
+        with mock.patch.object(refine, "evaluate", score):
+            got = refine.without_poor(score({}, ctx), ctx, lambda *a: None)
+        self.assertEqual([i["kind"] for i in ctx["items"]], ["wall", "lawn"])
+        self.assertEqual((got["measured"], ctx["left_out"]), (0.5, ["porches"]))
+
+    def test_a_porch_set_back_under_the_storey_above(self):
+        bp = self.bp()
+        bp["masses"][0]["recess"] = {"u": 10, "w": 8, "d": 2, "h": 5, "posts": [17]}
+        b = build(load(bp))
+        self.assertEqual(cell(b, 13, 2, 10)[0], "air")                     # open in front
+        self.assertNotEqual(cell(b, 13, 2, 8)[0], "air")                   # the wall two blocks behind
+        self.assertNotEqual(cell(b, 13, 7, 10)[0], "air")                  # the storey above stays
+        self.assertNotEqual(cell(b, 17, 2, 10)[0], "air")                  # on its post
+
+    def test_the_ground_keeps_the_doors_clear(self):
+        from blueprint.front import ground
+        bp = self.bp(openings=[{"mass": "main", "side": "south", "kind": "garage", "u": 2, "y": 0, "w": 5, "h": 4},
+                               {"mass": "main", "side": "south", "kind": "door", "u": 12, "y": 0, "w": 1, "h": 2}])
+        items = [self.item(bp, "lawn", 0, 21, -3, 0), self.item(bp, "drive", 1, 8, -3, 0, colour="grey"),
+                 self.item(bp, "path", 12, 13, -3, 0, colour="grey"), self.item(bp, "bush", 11, 14, 0, 2, colour="green"),
+                 self.item(bp, "bush", 16, 19, 0, 2, colour="green")]
+        site = ground(bp, items, self.CAM)["site"]
+        self.assertEqual([q["x"] for q in site["bushes"]], [17])           # none before the door
+        self.assertEqual(site["ground"][0]["material"], "grass_block")
+        b = build(ground(bp, items, self.CAM))
+        self.assertNotEqual(cell(b, 4, -1, 14)[1], "grass_block")          # the drive
+        self.assertNotEqual(cell(b, 12, -1, 14)[1], "grass_block")         # the path
+        self.assertEqual(cell(b, 9, -1, 14)[1], "grass_block")
+        self.assertEqual(ground(bp, [], self.CAM), bp)                     # nothing drawn, no ground
+
+    def test_tall_doors_and_garage_lights(self):
+        b = build(self.bp(openings=[
+            {"mass": "main", "side": "south", "kind": "garage", "u": 2, "y": 0, "w": 5, "h": 4, "frame": "top", "lights": True},
+            {"mass": "main", "side": "south", "kind": "door", "u": 12, "y": 0, "w": 1, "h": 4}]))
+        self.assertIn("glass", cell(b, 4, 2, 9)[1])
+        self.assertNotIn("glass", cell(b, 4, 0, 9)[1])
+        self.assertNotEqual(cell(b, 1, 1, 10)[1], cell(b, 4, 4, 10)[1])    # a lintel, no side posts

@@ -1,34 +1,33 @@
 """The check-and-correct loop: a build is compared with its photo and corrected, one change at
-a time, until it is close enough or nothing more helps.
+a time, until nothing more helps.
 
-Each build has the photo's windows, doors and garage doors where the photo has them
-(`facade.place_openings_3d`) and lists what its form asked that it could not build
-("conflicts"). It is judged two ways, combined into one score (`combined`, 0-1):
-- the computer measures (`score`): outline, proportions, roof line, each part's roof line,
-  windows and doors, colours. Repeatable, but only as good as the segmentation and the camera
-  angle;
-- the vision model (`vision.critique`): it looks at a render of the build beside the photo,
-  says what is wrong in the builder's own terms and rates how alike they are (0-10).
+A build has the photo's windows, doors and garage doors where the photo has them
+(`facade.place_openings`), what the drawing of its front shows (`front`), and lists what its form asked that it could not build
+("conflicts"). It is drawn through the photo's own camera (`camera`) and measured against the
+photo (`score`): outline, proportions, roof line, each part's roof line, windows and doors,
+colours. The vision model is never shown a build: beside a render it describes the render, and
+it rates nearly every build 8 or 9 of 10. It is only asked about the photo.
 
-First the photo-only check (`check_round`): the vision model answers questions about the photo
-alone for each of the build's parts (its roof, level, storeys, garage doors...), twice with the
-choices reversed, and the code compares the answers with the build. Then, each round, the
-corrections the critique asks for, the measures point to, or the build's conflicts need
-(`edits`) are built and measured; a correction is kept only when it helps, and undone when a
-later critique contradicts it. The loop stops at the target score, after `rounds` rounds, or
-when nothing helps, and returns the best build.
+1. The fit (`fit_shape`): the camera and the building's height, depth and width, fitted
+   together to the photo's outline.
+2. The photo-only check (`check_round`): the vision model answers questions about the photo
+   alone for each of the build's parts (its roof, level, storeys, garage doors...), twice with
+   the choices reversed, and the code compares the answers with the build.
+3. Rounds of corrections (`edits`) the measures or the build's conflicts point to. Each is
+   built and judged by the measures it should move (`AFFECTS`), and the best one kept.
 
-Corrections exist only in the builder's terms. What the model asked for beyond them ("gaps"),
-corrections that hit a limit ("limits") and ones that changed no block ("no_effect") are logged
-per photo; `summary` counts them over a run.
+Corrections exist only in the builder's terms. Ones that hit a limit ("limits") and ones that
+changed no block ("no_effect") are logged per photo; `summary` counts them over a run.
 
 Steps, from the repository's root (`measure` runs in between, in r2m_measure):
 
-    r2m_vlm\Scripts\python -m blueprint.refine prepare PHOTOS --out DIR [--model qwen3.8-27b]   read, find the building
-    r2m_vlm\Scripts\python -m blueprint.refine roofs PHOTOS --out DIR                          ask the roof questions again
-    r2m_vlm\Scripts\python -m blueprint.refine run PHOTOS --out DIR [--rounds 4] [--model qwen3.8-27b]
-    r2m_vlm\Scripts\python -m blueprint.refine judge PHOTOS --out DIR                          first build against final
-    r2m_vlm\Scripts\python -m blueprint.refine summary --out DIR
+    r2m_vlm\\Scripts\\python -m blueprint.refine prepare PHOTOS --out DIR [--model qwen3.8-27b]   read, find the building
+    r2m_vlm\\Scripts\\python -m blueprint.refine roofs PHOTOS --out DIR                          ask the roof questions again
+    r2m_vlm\\Scripts\\python -m blueprint.refine looks PHOTOS --out DIR                          ask what the parts look like again
+    r2m_vlm\\Scripts\\python -m blueprint.refine draw PHOTOS --out DIR                           outline the front again
+    r2m_vlm\\Scripts\\python -m blueprint.refine run PHOTOS --out DIR [--rounds 8] [--model qwen3.8-27b]
+    r2m_vlm\\Scripts\\python -m blueprint.refine judge PHOTOS --out DIR                          first build against final
+    r2m_vlm\\Scripts\\python -m blueprint.refine summary --out DIR
 
 PHOTOS are photo files or folders of <id>/photo.jpg.
 """
@@ -36,7 +35,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import itertools
 import json
 import sys
 import time
@@ -45,24 +43,15 @@ from pathlib import Path
 
 import numpy as np
 
-TARGET = 0.8            # a combined score this good ends the loop, with the measures alone at least
-MEASURED_TARGET = 0.7   # this (the model's resemblance is lenient: 9 of 10 for a first build measured 0.49)
-SHORTLIST = 3           # corrections the vision model judges per round, at most
-# the measured gain that keeps a correction the measures found (and the model does not
-# object to): low for a change of proportions (what the measures judge best), high for a
-# change of what the building is (a feature, the roof's type: what they cannot see), between
-# for the rest; a storey, the style, the kind or a mirror image of theirs only when the model
-# rates the result higher (a flip the measures wanted took a chalet's rating from 6 to 2)
-SHAPE_GAIN, CLEAR_GAIN, MEANING_GAIN = 0.02, 0.05, 0.08
-SHAPE_OPS = ("width", "height", "depth", "footprint", "share", "part_height", "part_depth", "part_level", "part_forward")
-MEANING_OPS = ("roof", "feature", "add_part", "remove_part", "units", "garage_wall", "skylights_on", "window_style",
-               "wall_material", "garage_doors")
-MODEL_ONLY = ("storeys", "style", "kind", "mirror")
-# what a building is shaped like, which the measures do see: the critique's corrections of these
-# need the measures not to find them worse too (on its own, the critique of a candidate confirms
-# little: shown a render, the model describes it)
-STRUCTURE_OPS = SHAPE_OPS + ("roof", "pitch", "ridge", "storeys", "mirror", "add_part", "remove_part", "garage_doors")
-WORSE = -0.03           # a correction the measures find this much worse is not shown
+# a correction the measures found is kept when the measures it should move gain this much ...
+OWN_GAIN = 0.02
+# ... and all of them together lose no more than this
+TOTAL_LOSS = -0.01
+# which measures each correction should move, and is judged by: a wing's height by the roof lines, not by
+# whether the windows happen to line up better
+SHAPE = ("outline", "proportions", "roof_line", "sections", "plan")
+AFFECTS = {"garage_doors": ("garages", "doors"), "windows": ("windows",), "window_style": ("windows",),
+           "share": SHAPE + ("windows",)}
 # a correction the photo-only check asks for (`vision.check`, asked twice, its answers kept where
 # both agree) is kept unless the measures find it this much worse. On builds rendered as their
 # own photos (`calibrate synthetic`, 50 buildings of 21 kinds) the measures told right corrections
@@ -77,10 +66,19 @@ STRICT_GAIN = -0.005
 # render's; a split-level house's right level measured 0.065 worse), against a camera error
 # alone (right level changes measured no worse in 96% of the buildings above)
 DOORS_GAIN = -0.1
-# kinds whose windows and doors the vision model can box one by one (elsewhere they are too
+# kinds whose windows and doors are not boxed one by one (there they are too
 # many, or not windows: on a 9-storey pagoda it drew a grid that is not there, in 80 s)
-BOXED_KINDS = ("house", "mansion", "cottage", "townhouse", "shop", "restaurant", "barn", "gas_station", "warehouse",
-               "factory", "greenhouse", "other")
+UNBOXED_KINDS = ("skyscraper", "stadium", "parking", "pavilion", "greenhouse", "mosque_temple", "lighthouse", "windmill")
+BOXED_STOREYS = 6           # and none taller than this
+BOXES_LIMIT = 2600          # tokens: about 75 boxes
+
+
+def boxed(read: dict) -> bool:
+    """Whether a building's windows are few enough to box one by one."""
+    from .compose import kind_of
+    storeys = [int(p.get("storeys") or 1) for p in ((read.get("form") or {}).get("parts") or [])
+               if isinstance(p, dict) and str(p.get("storeys") or 1).isdigit() and p.get("part") != "tower"]
+    return kind_of(read.get("kind")) not in UNBOXED_KINDS and max(storeys, default=1) <= BOXED_STOREYS
 
 
 def stem_of(p: Path) -> str:
@@ -114,13 +112,12 @@ ROOF_VIEW = "full"
 
 def prepare(path: Path, out: Path, vlm, seg, roof_view: str = ROOF_VIEW) -> dict:
     """The local model's reading (`describe.run_read`), the main building's box and visible
-    side, its windows and doors (BOXED_KINDS only), and its pixels;
+    side, its windows and doors (`boxed` buildings only), and its pixels;
     saved as <stem>.read.json, <stem>.photo.json and _work/<stem>/ (photo, masks, white.png
     for MapAnything)."""
     from PIL import Image
 
     from . import segment, vision
-    from .compose import kind_of
     from .describe import photo, run_read
     stem = stem_of(path)
     work = out / "_work" / stem
@@ -133,8 +130,8 @@ def prepare(path: Path, out: Path, vlm, seg, roof_view: str = ROOF_VIEW) -> dict
     t = time.time()
     loc = vision.locate(vlm, image)
     ops = {"boxes": [], "complete": False, "text": ""}
-    if kind_of(read.get("kind")) in BOXED_KINDS:
-        ops = vision.openings(vlm, image, 1000)
+    if boxed(read):
+        ops = vision.openings(vlm, image, BOXES_LIMIT)
     lab = segment.labels(seg, image)
     sb = segment.main_building(lab, loc["box"])
     rgb = np.array(image)
@@ -151,7 +148,26 @@ def prepare(path: Path, out: Path, vlm, seg, roof_view: str = ROOF_VIEW) -> dict
     (out / f"{stem}.photo.json").write_text(json.dumps(facts, indent=1), encoding="utf-8")
     if "roofs" not in read:                            # after the segmentation: a part's view needs its pixels
         add_roofs(read, vlm, image, out / f"{stem}.read.json", sb["mask"], roof_view)
+    if "looks" not in read:
+        add_looks(read, vlm, image, out / f"{stem}.read.json")
+    if facts["ok"] and not (out / f"{stem}.drawing.json").is_file():
+        add_drawing(stem, out, vlm)
     return facts
+
+
+def add_drawing(stem: str, out: Path, vlm) -> dict:
+    """The drawing of a prepared photo's front (`drawing.draw`), saved as <stem>.drawing.json."""
+    from PIL import Image
+
+    from . import drawing
+    t = time.time()
+    work = out / "_work" / stem
+    facts = _json(out / f"{stem}.photo.json") or {}
+    mask = np.array(Image.open(work / "mask.png")) > 127
+    d = drawing.draw(vlm, Image.open(work / "photo.png").convert("RGB"), facts.get("openings") or [], mask)
+    d["seconds"] = round(time.time() - t, 1)
+    (out / f"{stem}.drawing.json").write_text(json.dumps(d, indent=1), encoding="utf-8")
+    return d
 
 
 # --- run: the loop ------------------------------------------------------------------------------
@@ -162,6 +178,29 @@ def add_roofs(read: dict, vlm, image, path: Path, mask=None, view: str = "full")
     read["roofs"] = roof_pass(vlm, image, read, mask, view)
     read["roofs_view"] = view if mask is not None else "full"
     read["seconds_roofs"] = round(time.time() - t, 1)
+    path.write_text(json.dumps(read, indent=1, ensure_ascii=False), encoding="utf-8")
+    return read
+
+
+def look_names() -> dict:
+    """{name: what it is} of the features the checklist asks about: every one the builder has that
+    a photo either shows or does not."""
+    from .styles import FEATURES
+    skip = ("gables", "eaves", "units", "crown", "towers", "tiers", "podium")          # not yes or no: the form's
+    return {k: v[1] for k, v in FEATURES.items() if k not in skip}
+
+
+def add_looks(read: dict, vlm, image, path: Path) -> dict:
+    """What each part looks like (`vision.part_look`) and the features the photo shows
+    (`vision.checklist`), written into a reading as "looks" and saved."""
+    from . import vision
+    t = time.time()
+    parts = [p for p in ((read.get("form") or {}).get("parts") or []) if isinstance(p, dict)]
+    n = len(parts)
+    read["looks"] = {"parts": [vision.part_look(vlm, image, vision.part_words(n, k, str(p.get("part") or "wing").lower()))
+                               for k, p in enumerate(parts)],
+                     "features": vision.checklist(vlm, image, look_names())}
+    read["seconds_looks"] = round(time.time() - t, 1)
     path.write_text(json.dumps(read, indent=1, ensure_ascii=False), encoding="utf-8")
     return read
 
@@ -240,30 +279,14 @@ def trusted_measure(out: Path, stem: str, facts: dict | None) -> dict | None:
     return m
 
 
-def camera(facts: dict, measure: dict | None) -> tuple:
-    """(yaw, pitch) to render the build as the photo sees it: which side from the vision
-    model (MapAnything's left and right agreed with the better outline on only 26 of 46
-    photos), how far round and how high from MapAnything (else 30 and 12 degrees). The
-    renderer's positive yaw looks from the front left."""
-    side = ((facts or {}).get("locate") or {}).get("side", "none")
-    yaw_m = abs(float(measure.get("camera_yaw_deg", 30.0))) if measure else 30.0
-    pitch = float(measure.get("camera_pitch_deg", 12.0)) if measure else 12.0
-    yaw = 0.0 if side == "none" else max(12.0, min(60.0, yaw_m)) * (1 if side == "left" else -1)
-    return yaw, max(-25.0, min(50.0, pitch))
-
-
-# the label view's colours (`render.render_codes`): build.LABELS index -> hue slot, None = white;
-# windows, doors, garage doors and skylights each their own
-LABEL_COLOURS = {1: None, 11: None, 2: 1, 12: 1, 3: 6, 4: 0, 5: 5, 6: 3, 7: 4, 8: 7, 9: 2, 10: 2, 13: 2}
-
-
 def evaluate(state: dict, ctx: dict) -> dict:
     """Compose a state, put the photo's windows, doors and garage doors where the photo has
-    them (`facade.place_openings_3d`, when MapAnything placed them), build, render (the build,
+    them (`placed`), build, render (the build,
     what each block is, which part it belongs to) and measure; the conflicts are what the
     form asked that the build could not do."""
     from .compose import compose
-    bp = compose(state["form"], state["style"], state["kind"], ctx["measure"], adjust=state["adjust"])
+    bp = compose(state["form"], state["style"], state["kind"], ctx["measure"], adjust=state["adjust"],
+                 colours=ctx.get("colours"))
     return evaluate_bp(bp, ctx, state)
 
 
@@ -271,24 +294,18 @@ def evaluate_bp(bp: dict, ctx: dict, state: dict | None = None, place: bool = Tr
     """`evaluate` of a blueprint: with `place` the photo's openings replace its own."""
     from . import score
     from .build import build
-    from .facade import fractions, place_openings_3d
-    from .render import render_codes, render_rgba
+    from .facade import fractions
+    from .camera import picture
     conflicts = list((bp.get("meta") or {}).get("conflicts") or [])
-    if place and ctx.get("openings3d"):
+    if place and (ctx.get("boxes") or ctx.get("openings3d") or ctx.get("items")):
         meta = bp.get("meta")
-        bp, notes = place_openings_3d(bp, ctx["openings3d"], ctx.get("side"), ctx.get("garages", True))
+        bp, notes = placed(bp, ctx)
         bp["meta"] = meta
         conflicts += notes["grown"] + notes["lost"]
     b = build(bp)
     key = hashlib.md5(b["shape"].tobytes() + b["material"].tobytes() + str(b["dims"]).encode()).hexdigest()
-    cam = (ctx["yaw"], ctx["pitch"], ctx["size"])
-    rgba = render_rgba(b["shape"], b["material"], *cam)
-    bf = None
-    if rgba is not None:
-        lab = render_codes(b["shape"], b["material"], b["labels"], LABEL_COLOURS, *cam)
-        n = min(8, len(b["parts"]))
-        parts = render_codes(b["shape"], b["material"], b["part"], {0: None, **{k: k - 1 for k in range(1, n + 1)}}, *cam)
-        bf = score.build_facts(rgba, lab, parts, n)
+    pic = picture(b, ctx["camera"], ctx["size"])
+    bf = score.build_facts(pic["rgba"], pic["labels"], pic["parts"], len(b["parts"])) if pic else None
     pf = ctx["photo_facts"]
     if bf is not None and pf is not None and pf.get("openings3d") is not None:
         bf["openings3d"] = fractions(bp, b, ctx.get("side"))
@@ -298,144 +315,38 @@ def evaluate_bp(bp: dict, ctx: dict, state: dict | None = None, place: bool = Tr
         dz = max(m["z"] + m["d"] for m in boxes) - min(m["z"] for m in boxes)
         bf["plan"] = dz / max(wx, 1)
     scores = score.compare(pf, bf) if bf is not None and pf is not None else {}
-    return {"state": state, "bp": bp, "build": b, "key": key, "rgba": rgba, "scores": scores,
+    return {"state": state, "bp": bp, "build": b, "key": key, "rgba": pic["rgba"] if pic else None, "scores": scores,
             "measured": scores["total"][0] if scores else None, "conflicts": conflicts,
             "diag": score.diagnose(pf, bf) if scores else {}}
 
 
+def placed(bp: dict, ctx: dict) -> tuple:
+    """A blueprint with the photo's openings: its boxes seen through the photo's camera, else where
+    MapAnything put them."""
+    from . import front
+    from .facade import place_openings, place_openings_3d
+    if ctx.get("items") and ctx.get("gables"):
+        bp, _ = front.add_gables(bp, ctx["items"], ctx["camera"])
+    if ctx.get("boxes"):
+        bp, notes = place_openings(bp, ctx["boxes"], ctx["camera"], ctx.get("side"), ctx.get("garages", True),
+                                   ctx.get("lofts", False))
+    elif ctx.get("openings3d"):
+        bp, notes = place_openings_3d(bp, ctx["openings3d"], ctx.get("side"), ctx.get("garages", True))
+    else:                                              # too many to box: compose's own rows of them
+        notes = {"grown": [], "lost": []}
+    if ctx.get("items") and ctx.get("camera"):
+        bp, more = front.draw_on(bp, ctx["items"], ctx["camera"], ctx.get("bays", True), ctx.get("walls"))
+        notes = dict(notes, drawn=more)
+    return bp, notes
+
+
 def view(res: dict):
-    """The render the vision model sees: the build on a plain background, cropped."""
+    """The build as the photo's camera sees it, on a plain background, cropped."""
     from PIL import Image
 
     from .render import finish
     from .vision import SIDE
     return finish(Image.fromarray(res["rgba"]), SIDE)
-
-
-def combined(res: dict):
-    """The measures' total and the vision model's resemblance (out of 10), averaged; either
-    alone when the other is missing."""
-    parts = [v for v in (res.get("measured"), None if res.get("resemblance") is None else res["resemblance"] / 10)
-             if v is not None]
-    return round(float(np.mean(parts)), 3) if parts else None
-
-
-def _kept(hist: list) -> list:
-    """The corrections the final build has: those kept, less those undone."""
-    out = []
-    for h in hist:
-        if h.get("reverted") and h["reverted"] in out:
-            out.remove(h["reverted"])
-        acc = h.get("accepted")
-        out += acc if isinstance(acc, list) else [acc] if acc else []
-    return out
-
-
-def _verify(edit: dict, before: dict, after: dict, gain: float) -> str:
-    """Whether a correction is kept, judged from the critique of the build before it and of
-    the candidate on its own: "kept", or why not. Not when the new critique asks to undo it or
-    rates the build lower; a correction the model asked for is kept when its complaint is
-    gone; one the measures found when they gain enough (a storey, style, kind or mirror image
-    of theirs only when the model rates the result higher)."""
-    from .edits import _feature_name
-    if _contradicts(after, edit):
-        return "contradicted"
-    ra, rb = after.get("resemblance"), before.get("resemblance")
-    if ra is not None and rb is not None and ra < rb:
-        return f"rated lower ({rb:g} -> {ra:g})"
-    op = edit.get("op")
-    if edit.get("why") != "vision":
-        if op in MODEL_ONLY:
-            return "kept" if ra is not None and rb is not None and ra > rb else "not rated higher"
-        need = MEANING_GAIN if op in MEANING_OPS else CLEAR_GAIN
-        return "kept" if gain >= need else "too small a gain"
-    still = False                                      # the complaint that asked for it, still there?
-    if op == "feature":
-        words = after.get("missing" if edit.get("on", True) else "extra") or []
-        still = edit.get("name") in {_feature_name(w) for w in (words if isinstance(words, list) else [words])}
-    elif op in ("roof", "pitch"):
-        want = {"pitch": "steeper" if edit.get("delta", 0) > 0 else "flatter"}.get(op)
-        still = any(str(r.get("pitch")).lower() == want if want else
-                    (r.get("type_ok") is False and str(r.get("type")).lower() == edit.get("value"))
-                    for r in _roofs(after))
-    elif op in ("style", "kind"):
-        still = after.get(f"{op}_ok") is False
-    elif op == "mirror":
-        still = after.get("mirrored") is True
-    elif op in ("width", "height", "depth", "storeys"):
-        axis = "height" if op == "storeys" else op
-        still = str((after.get("proportions") or {}).get(axis, "ok")).lower() != "ok"
-    elif op in ("part_height", "part_depth", "part_level", "part_forward", "garage_doors") or (
-            op == "share" and edit.get("part") is not None):
-        key = {"part_height": "height", "part_depth": "depth", "part_level": "level", "part_forward": "forward",
-               "share": "width", "garage_doors": "garage_doors"}[op]
-        entry = _part_entry(after, edit.get("shown"))
-        if entry is not None:
-            v = entry.get(key)
-            still = (v is not None and int(_num(v, -1)) != int(edit.get("value", -2))) if key == "garage_doors" \
-                else str(v or "ok").lower() != "ok"
-    elif op == "windows":
-        still = str(after.get("windows") or "ok").lower() != "ok"
-    elif op == "colour":
-        still = str(after.get(f"{edit.get('role')}_colour") or "ok").lower() not in ("ok", "same", "correct", "none")
-    elif op == "add_part":
-        still = str(after.get("missing_part") or "none").lower() in ("left", "right")
-    elif op == "garage_wall":
-        still = str(after.get("garage") or "ok").lower() == "other_side"
-    return "complaint still there" if still else "kept"
-
-
-def _roofs(crit: dict) -> list:
-    """The critique's roof answers, from its "parts" (or an older answer's "roofs"), as
-    {"part", "type_ok", "type", "pitch"}."""
-    out = [r for r in (crit.get("roofs") or []) if isinstance(r, dict)]
-    for p in crit.get("parts") or []:
-        if isinstance(p, dict):
-            out.append({"part": p.get("part"), "type_ok": p.get("roof_ok"), "type": p.get("roof_type"),
-                        "pitch": p.get("pitch")})
-    return out
-
-
-def _num(v, default=0.0) -> float:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def _part_entry(crit: dict, shown) -> dict | None:
-    """The critique's entry for the build's part shown as number `shown`."""
-    for p in crit.get("parts") or []:
-        if isinstance(p, dict) and shown is not None and int(_num(p.get("part"), -1)) == int(shown):
-            return p
-    return None
-
-
-def _contradicts(crit: dict, edit: dict) -> bool:
-    """Whether a critique asks to undo `edit`: a feature just added now called extra (or
-    removed, now missing), a pitch just raised now to be flatter, a style or kind just set now
-    called wrong, a mirror just made now called mirrored."""
-    from .edits import _feature_name
-    op = edit.get("op")
-    if op == "feature":
-        words = crit.get("extra" if edit.get("on", True) else "missing") or []
-        return edit.get("name") in {_feature_name(w) for w in (words if isinstance(words, list) else [words])}
-    if op == "pitch":
-        want = "flatter" if edit.get("delta", 0) > 0 else "steeper"
-        return any(str(r.get("pitch")).lower() == want for r in _roofs(crit))
-    if op in ("style", "kind"):
-        return crit.get(f"{op}_ok") is False
-    if op == "mirror":
-        return crit.get("mirrored") is True
-    opposite = {"part_height": ("height", "too_tall", "too_low"), "part_depth": ("depth", "too_deep", "too_shallow"),
-                "part_level": ("level", "should_be_higher", "should_be_lower"),
-                "part_forward": ("forward", "should_go_back", "should_come_forward")}
-    if op in opposite:                                 # raised, and now called too tall
-        key, after_up, after_down = opposite[op]
-        entry = _part_entry(crit, edit.get("shown"))
-        up = _num(edit.get("factor", edit.get("delta", 0)), 0) > (1 if "factor" in edit else 0)
-        return entry is not None and str(entry.get(key) or "").lower() == (after_up if up else after_down)
-    return False
 
 
 def _scores(res: dict) -> dict:
@@ -446,10 +357,10 @@ def _scores(res: dict) -> dict:
 def context(stem: str, out: Path) -> tuple:
     """(ctx, photo, read): what `evaluate` measures builds of one prepared photo with: its
     measures (`score.photo_facts`, and its openings on the building when MapAnything placed
-    them), its measurement, and the camera to render builds from."""
+    them), its measurement, and the photo's camera (`camera`) to draw builds with."""
     from PIL import Image
 
-    from . import score
+    from . import camera, score, segment
     read = _json(out / f"{stem}.read.json")
     facts = _json(out / f"{stem}.photo.json") or {}
     work = out / "_work" / stem
@@ -462,19 +373,45 @@ def context(stem: str, out: Path) -> tuple:
         boxes = facts.get("openings") or []
         pf = score.photo_facts(np.array(photo), seg, boxes if (facts.get("openings_complete") or len(boxes) >= 3)
                                else None)
-    yaw, pitch = camera(facts, measure)
     side = ((facts or {}).get("locate") or {}).get("side", "none")
     openings3d = (measure or {}).get("openings") or None
+    if openings3d and not facts.get("openings_complete"):
+        # an answer cut off part-way lists the windows of part of the building: its doors only
+        openings3d = [o for o in openings3d if "door" in str(o.get("label"))] or None
     garages = has_garages((read or {}).get("form") or {})
-    if pf is not None and openings3d:
-        from .facade import photo_fractions
-        pf["openings3d"] = photo_fractions(openings3d, garages)
+    frame_boxes = None
+    if pf is not None and pf.get("openings"):
+        if not garages:                                # the reading says it has none (`facade.kind_of`)
+            for b in pf["openings"]["garage"]:
+                pf["openings"]["door" if b[3] - b[1] >= 1.4 * (b[2] - b[0]) and b[3] > 0.88 else "window"].append(b)
+            pf["openings"]["garage"] = []
+        frame_boxes = [{"label": k, "box": b} for k, bs in pf["openings"].items() for b in bs
+                       if facts.get("openings_complete") or k == "door"] or None
     if pf is not None and measure and side in ("left", "right") and float(measure.get("corner_view_deg", 0)) >= 15 \
             and float(measure.get("depth_m", 0)) <= 1.3 * float(measure.get("width_m", 1)):
         # the photo sees a side wall: MapAnything's depth over width (compose keeps its front then)
         pf["plan"] = float(measure["depth_m"]) / max(float(measure["width_m"]), 1e-3)
-    ctx = {"measure": measure, "photo_facts": pf, "yaw": yaw, "pitch": pitch, "size": 512,
-           "openings3d": openings3d, "side": side if side in ("left", "right") else None, "garages": garages}
+    boxes = facts.get("openings") or []
+    colours = None
+    if facts.get("ok"):
+        colours = segment.part_colours(np.array(photo), seg["mask"] & ~seg["occluders"],
+                                       [p for p in ((read or {}).get("form") or {}).get("parts") or [] if isinstance(p, dict)],
+                                       score.boxes_mask(boxes, seg["mask"].shape))
+    ctx = {"measure": measure, "colours": colours, "photo_facts": pf, "camera": camera.from_measure(side, measure), "size": 512,
+           "openings3d": openings3d, "boxes": frame_boxes, "side": side if side in ("left", "right") else None, "garages": garages,
+           "items": None, "gables": False,
+           "bays": bool((((read or {}).get("looks") or {}).get("features") or {}).get("bay_windows", True))}
+    form, looks = (read or {}).get("form") or {}, ((read or {}).get("looks") or {}).get("parts") or []
+    ctx["walls"] = {f"p{k}": [w for w in (p.get("wall") or form.get("wall"), (looks[k] if k < len(looks) else {}).get("wall")) if w]
+                    for k, p in enumerate(p for p in form.get("parts") or [] if isinstance(p, dict))}
+    drawing = _json(out / f"{stem}.drawing.json")
+    if drawing and facts.get("ok") and drawing.get("items"):
+        from .front import framed
+        features = ((read or {}).get("looks") or {}).get("features") or {}
+        ctx["items"] = [i for i in framed(drawing, facts["frame"], photo.size)
+                        # outlined shutters count when a reading says the building has them
+                        if i["kind"] != "shutter" or form.get("shutters") or features.get("shutters")]
+        ctx["lofts"] = str((read or {}).get("kind")) == "barn"
     return ctx, photo, read
 
 
@@ -553,54 +490,157 @@ def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree"
     return cur, entry
 
 
-def refine_one(stem: str, out: Path, vlm, rounds: int = 4, log=print, check: str = "agree") -> dict:
+def own_gain(edit: dict, before: dict, after: dict) -> float:
+    """How much a correction gains on the measures it should move (`AFFECTS`; the shape's for the
+    rest), weighted as the total weighs them."""
+    from .score import WEIGHTS
+    keys = [k for k in AFFECTS.get(edit["op"], SHAPE) if k in before["scores"] and k in after["scores"]]
+    if not keys:
+        return 0.0
+    w = sum(WEIGHTS[k] for k in keys)
+    return sum(WEIGHTS[k] * (after["scores"][k][0] - before["scores"][k][0]) for k in keys) / w
+
+
+# the outlines tried without, together, and how much better the build must be without them
+DRAWN = {"gables": ("gable",), "porches": ("porch_roof", "post", "railing"), "walls": ("wall",),
+         "details": ("shutter", "bay", "dormer", "chimney")}
+POOR = {"gables": 0.015, "porches": 0.025, "walls": 0.015, "details": 0.015}    # (the score hardly sees a porch)
+
+# the heights and depths the fit tries, times the reading's
+FIT_STEPS = (0.62, 0.72, 0.85, 0.93, 1.08, 1.18, 1.38, 1.6)
+
+
+def fit_shape(cur: dict, ctx: dict, log=print) -> tuple:
+    """(build, what was fitted): the photo's camera and the building's height, depth and width
+    against each other, fitted together to the photo's outline: the camera first, then each
+    scale that makes the outline fit clearly better, then the camera again (a height or a width with its own
+    camera: a tall building near by and a lower one farther off look alike). A photo's outline
+    alone cannot tell a tall building from a near camera, so both stay near what was measured
+    (`camera.LEEWAY`; a scale costs more the farther it goes)."""
+    from . import camera
+    from .spec import BlueprintError
+    pf = ctx["photo_facts"]
+    if pf is None:
+        return cur, {}
+    start = ctx["camera"]
+    ctx["camera"], like = camera.fit(cur["build"]["shape"] > 0, pf, start)
+    rec = {"camera_measured": start, "outline": [round(like, 3)], "scale": {}}
+
+    def try_scale(axis: str, f: float):
+        state = json.loads(json.dumps(cur["state"]))
+        sc = state["adjust"].setdefault("scale", {})
+        sc[axis] = round(float(sc.get(axis, 1.0)) * f, 3)
+        if not 0.4 <= sc[axis] <= 2.5:
+            return None
+        try:
+            b = build_of(state, ctx)
+        except (BlueprintError, ValueError, KeyError, TypeError, IndexError):
+            return None
+        occ = b["shape"] > 0
+        cam = camera.fit(occ, pf, start, 1)[0] if axis != "depth" else ctx["camera"]
+        sil = camera.outline(camera.surface_points(occ), camera.frame(occ), cam)
+        return camera.likeness(sil, pf) - 0.015 * (np.log(sc[axis]) / 0.3) ** 2, state
+    for _ in range(2):
+        changed = False
+        for axis in ("height", "depth", "width"):
+            base = try_scale(axis, 1.0)
+            tried = [t for t in (try_scale(axis, f) for f in FIT_STEPS) if t is not None]
+            if base is None or not tried:
+                continue
+            best = max(tried, key=lambda t: t[0])
+            if best[0] > base[0] + 0.012:
+                cur, changed = dict(cur, state=best[1]), True
+        if not changed:
+            break
+        ctx["camera"], like = camera.fit(build_of(cur["state"], ctx)["shape"] > 0, pf, start)
+        rec["outline"].append(round(like, 3))
+    cur = evaluate(cur["state"], ctx)
+    rec.update(camera=ctx["camera"], scale=cur["state"]["adjust"].get("scale") or {})
+    log(f"  fitted: outline {rec['outline']}, scale {rec['scale']}")
+    return cur, rec
+
+
+def with_ground(cur: dict, ctx: dict) -> dict:
+    """A finished build with the ground the drawing shows round it (`front.ground`)."""
+    from .build import build
+    from .camera import picture
+    from .front import ground
+    bp = ground(cur["bp"], ctx["items"], ctx["camera"])
+    if not (bp.get("site") or {}).get("ground"):
+        return cur
+    b = build(bp)
+    pic = picture(b, ctx["camera"], ctx["size"], about=cur["build"])
+    return dict(cur, bp=dict(bp, meta=cur["bp"].get("meta")), build=b, rgba=pic["rgba"] if pic else cur["rgba"])
+
+
+def with_gables(cur: dict, ctx: dict, log=print) -> dict:
+    """The build with the drawing's front gables it lacks (`front.add_gables`), when its shape fits
+    the photo about as well with them (the eaves of a build are rarely exact enough for better)."""
+    if not any(i["kind"] == "gable" for i in ctx.get("items") or []) or not cur["scores"]:
+        return cur
+    ctx["gables"] = True
+    res = evaluate(cur["state"], ctx)
+    if len(res["bp"]["masses"]) > len(cur["bp"]["masses"]) and own_gain({"op": "gables"}, cur, res) >= -0.03:
+        log(f"  gables drawn: {len(res['bp']['masses']) - len(cur['bp']['masses'])} added")
+        return res
+    ctx["gables"] = False
+    return cur
+
+
+def without_poor(cur: dict, ctx: dict, log=print) -> dict:
+    """The build without the kinds of outlines it fits the photo clearly better without
+    (`DRAWN`): traced badly, or through a camera that is off, they do harm."""
+    if not ctx.get("items") or not cur["scores"]:
+        return cur
+    for name, kinds in DRAWN.items():
+        items = ctx["items"]
+        ctx["items"] = [i for i in items if i["kind"] not in kinds]
+        if len(ctx["items"]) < len(items):
+            res = evaluate(cur["state"], ctx)
+            if res["scores"] and res["measured"] > cur["measured"] + POOR[name]:
+                log(f"  outlined {name} left out: {res['measured'] - cur['measured']:+.3f} without them")
+                ctx.setdefault("left_out", []).append(name)
+                cur = res
+                continue
+        ctx["items"] = items
+    return cur
+
+
+def build_of(state: dict, ctx: dict) -> dict:
+    """Only the blocks of a state, without drawing or scoring them."""
+    from .build import build
+    from .compose import compose
+    bp = compose(state["form"], state["style"], state["kind"], ctx["measure"], adjust=state["adjust"],
+                 colours=ctx.get("colours"))
+    if ctx.get("boxes") or ctx.get("openings3d"):
+        bp, _ = placed(bp, ctx)
+    return build(bp)
+
+
+def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str = "agree", site: bool = True) -> dict:
+    """The first build of a photo's reading, corrected (see the module docstring), with the ground
+    the photo shows round it (`site`); saved as
+    <stem>/first.* and final.*, and the log as <stem>.refine.json."""
     from . import edits as E
-    from . import vision
     from .spec import BlueprintError
     t0 = time.time()
     ctx, photo, read = context(stem, out)
-    measure, yaw, pitch, pf = ctx["measure"], ctx["yaw"], ctx["pitch"], ctx["photo_facts"]
     cur = evaluate(E.initial(read), ctx)
-    first = cur
-    hist, gaps, no_effect, limits, invalid = [], [], [], [], []
+    cur, fitted = fit_shape(cur, ctx, log)
+    cur = without_poor(with_gables(cur, ctx, log), ctx, log)
+    first = evaluate(E.initial(read), ctx)             # through the same camera, to compare
+    hist, no_effect, limits, invalid, kept = [], [], [], [], []
     if vlm is not None and check != "off":
         cur, entry = check_round(cur, ctx, vlm, photo, log, check)
         hist.append(entry)
+        kept += entry["accepted"]
     tried = set()
-    prev = None                                        # (the build before the last kept correction, that correction)
-    scored = []                                        # every build the model rated: (round, build, its corrections)
-    for rnd in range(rounds + 1):
-        if cur.get("critique") is not None:            # critiqued as a candidate last round
-            text, numbers, crit = cur["critique"]
-        else:
-            text, numbers = E.describe_state(cur["state"], cur["bp"])
-            crit = vision.critique(vlm, photo, view(cur), text)
-            cur["critique"] = (text, numbers, crit)
-        cur["resemblance"] = crit.get("resemblance")
-        entry = {"round": rnd, "measured": _scores(cur), "resemblance": cur["resemblance"], "combined": combined(cur),
-                 "critique": {k: v for k, v in crit.items() if k != "text"}, "conflicts": cur.get("conflicts") or []}
-        scored.append((rnd, cur, _kept(hist)))
+    for rnd in range(rounds):
+        entry = {"round": rnd, "measured": _scores(cur), "conflicts": cur.get("conflicts") or [], "judged": []}
         hist.append(entry)
-        log(f"  round {rnd}: combined {entry['combined']}, measured {entry['measured'].get('total')}, "
-            f"resemblance {cur['resemblance']}")
-        if prev is not None and _contradicts(crit, prev[1]):
-            # the model now asks to undo what it just asked for (a porch added, then called extra)
-            entry["reverted"] = E.label(prev[1])
-            log(f"  undid {entry['reverted']}: the next critique contradicts it")
-            cur, prev = prev[0], None
-            if rnd == rounds:
-                break
-            continue
-        good = entry["combined"] is not None and entry["combined"] >= TARGET and (
-            cur["measured"] is None or cur["measured"] >= MEASURED_TARGET)
-        if rnd == rounds or good:
-            entry["stop"] = "rounds" if rnd == rounds else "target"
-            break
-        cands, g = E.from_critique(crit, cur["state"], numbers)
-        gaps += [{"round": rnd, "gap": x} for x in g]
+        cands = E.from_conflicts(cur.get("conflicts"), cur["state"], cur["bp"])
         cands += E.from_measures(cur["diag"], cur["state"], cur["bp"]) if cur["diag"] else []
-        cands += E.from_conflicts(cur.get("conflicts"), cur["state"], cur["bp"])
-        evaluated = []
+        better = []
         for e in cands:
             name = E.label(e)
             if (cur["key"], name) in tried:
@@ -610,7 +650,7 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 4, log=print, check: str
             if note:
                 (invalid if note.startswith("invalid") else limits).append({"round": rnd, "edit": name, "note": note})
                 continue
-            if new == cur["state"]:                    # already so (a chimney it has): nothing to try
+            if new == cur["state"]:
                 continue
             try:
                 res = evaluate(new, ctx)
@@ -620,72 +660,40 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 4, log=print, check: str
             if res["key"] == cur["key"]:
                 no_effect.append({"round": rnd, "edit": name, "why": e.get("why")})
                 continue
-            res["edit"] = e
-            res["gain"] = (res["measured"] - cur["measured"]) if res["measured"] is not None and cur["measured"] is not None else 0.0
-            evaluated.append(res)
-        evaluated.sort(key=lambda r: -r["gain"])
-        entry["candidates"] = [{"edit": E.label(r["edit"]), "why": r["edit"].get("why"), "gain": round(r["gain"], 3)}
-                               for r in evaluated]
-        # the model's own corrections and the measures' in turn, the model's first: led by the
-        # measured gain alone, small changes of proportion always came first and its asks
-        # (dormers, skylights) were never shown to it
-        fine = [r for r in evaluated if r["gain"] > WORSE]
-        short = []
-        for pair in itertools.zip_longest([r for r in fine if r["edit"].get("why") == "vision"],
-                                          [r for r in fine if r["edit"].get("why") != "vision"]):
-            short += [r for r in pair if r is not None]
-        short = short[:SHORTLIST]
-        accepted = None
-        for r in short:
-            op, why = r["edit"]["op"], r["edit"].get("why")
-            if why == "conflict":
-                # what the form asked and the build could not do: kept unless the measures object
-                verdict = "kept" if r["gain"] >= CHECK_GAIN else "measured worse"
-            elif op in SHAPE_OPS and why != "vision":
-                # proportions the measures found are kept on the measures: the next critique and
-                # the best-build rule catch one the model finds worse
-                verdict = "kept" if r["gain"] >= SHAPE_GAIN else "too small a gain"
-            else:
-                # the rest is checked by critiquing the candidate on its own: asked which of two
-                # builds is closer, the model picked the image shown last 59 times in 70
-                text_c, numbers_c = E.describe_state(r["state"], r["bp"])
-                crit_c = vision.critique(vlm, photo, view(r), text_c)
-                r["critique"] = (text_c, numbers_c, crit_c)
-                verdict = _verify(r["edit"], crit, crit_c, r["gain"])
-                if verdict == "kept" and why == "vision" and op in STRUCTURE_OPS and r["gain"] < STRICT_GAIN:
-                    verdict = "measured worse"             # the critique's own say-so is weak (it describes the render)
-            entry.setdefault("judged", []).append({"edit": E.label(r["edit"]), "verdict": verdict,
-                                                   "gain": round(r["gain"], 3),
-                                                   "resemblance": (r.get("critique") or (0, 0, {}))[2].get("resemblance")})
-            if verdict == "kept":
-                accepted = r
-                break
-        if accepted is None:
+            if not res["scores"] or not cur["scores"]:
+                continue
+            own, total = own_gain(e, cur, res), res["measured"] - cur["measured"]
+            # what the form asked and the build could not do is kept unless the measures object
+            ok = total >= CHECK_GAIN / 2 if e.get("why") == "conflict" else own >= OWN_GAIN and total >= TOTAL_LOSS
+            entry["judged"].append({"edit": name, "why": e.get("why"), "own": round(own, 3), "total": round(total, 3),
+                                    "verdict": "helps" if ok else "too small a gain" if total >= TOTAL_LOSS else "worse"})
+            if ok:
+                better.append((e.get("why") == "conflict", own, name, res))
+        if not better:
             entry["stop"] = "no correction helped"
             break
-        entry["accepted"] = E.label(accepted["edit"])
-        log(f"  kept {entry['accepted']} (measured gain {accepted['gain']:+.3f})")
-        prev = (cur, accepted["edit"])
-        cur = accepted
-    # the best build the loop saw, not just its last: each correction looked better at the
-    # time, yet a run of them can end worse (a chalet widened three times and mirrored)
-    best_round, cur, kept = max(scored, key=lambda t: (combined(t[1]) or -1.0, t[1]["measured"] or -1.0))
+        _, own, name, cur = max(better, key=lambda t: t[:2])
+        entry["accepted"] = name
+        kept.append(name)
+        log(f"  kept {name} (gained {own:+.3f} on its own measures)")
     d = out / stem
     d.mkdir(parents=True, exist_ok=True)
     from .minecraft.schem import write_schem
+    if site and ctx.get("items") and cur["rgba"] is not None:       # after the last score: the ground is not the building
+        cur = with_ground(cur, ctx)
     for tag, res in (("first", first), ("final", cur)):
-        view(res).save(d / f"{tag}.png")
+        if res["rgba"] is not None:
+            view(res).save(d / f"{tag}.png")
         (d / f"{tag}.blueprint.json").write_text(json.dumps(res["bp"], indent=1), encoding="utf-8")
         try:
             write_schem(res["build"]["shape"], res["build"]["material"], d / f"{tag}.schem")
         except ImportError:                            # no nbtlib here (r2m_vlm): `python -m blueprint` writes it
             pass
-    rec = {"id": stem, "camera": [yaw, pitch], "measured": measure is not None, "photo_measures": pf is not None,
-           "first": {"measured": _scores(first), "resemblance": first.get("resemblance"), "combined": combined(first)},
-           "final": {"measured": _scores(cur), "resemblance": cur.get("resemblance"), "combined": combined(cur),
-                     "state": cur["state"], "round": best_round},
-           "kept": kept, "rounds": hist, "gaps": gaps, "conflicts": {"first": first.get("conflicts") or [],
-                                                                     "final": cur.get("conflicts") or []},
+    rec = {"id": stem, "camera": ctx["camera"], "fit": fitted, "measured": ctx["measure"] is not None,
+           "photo_measures": ctx["photo_facts"] is not None,
+           "first": {"measured": _scores(first)}, "final": {"measured": _scores(cur), "state": cur["state"]},
+           "outlines_left_out": ctx.get("left_out") or [], "kept": kept, "rounds": hist, "conflicts": {"first": first.get("conflicts") or [],
+                                                       "final": cur.get("conflicts") or []},
            "limits": limits, "no_effect": no_effect, "invalid": invalid, "seconds": round(time.time() - t0, 1)}
     (out / f"{stem}.refine.json").write_text(json.dumps(rec, indent=1, default=str), encoding="utf-8")
     return rec
@@ -723,7 +731,7 @@ def judge(stem: str, out: Path, vlm) -> dict:
 
 
 def summary(out: Path) -> dict:
-    """Over a run: first and final scores, the corrections kept, and the capability gaps."""
+    """Over a run: first and final scores, and the corrections kept."""
     recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(out.glob("*.refine.json"))]
     judged = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(out.glob("*.judge.json"))]
 
@@ -732,16 +740,13 @@ def summary(out: Path) -> dict:
         return round(float(np.mean(vals)), 3) if vals else None
     s = {"photos": len(recs)}
     for tag in ("first", "final"):
-        s[tag] = {"combined": mean(r[tag]["combined"] for r in recs),
-                  "resemblance": mean(r[tag]["resemblance"] for r in recs),
-                  "measured": mean(r[tag]["measured"].get("total") for r in recs),
+        s[tag] = {"measured": mean(r[tag]["measured"].get("total") for r in recs),
                   "outline": mean(r[tag]["measured"].get("outline") for r in recs),
                   "proportions": mean(r[tag]["measured"].get("proportions") for r in recs)}
     s["changed"] = sum(1 for r in recs if r["kept"])
     s["kept"] = Counter(k.split("(")[0] for r in recs for k in r["kept"]).most_common()
     s["no_effect"] = Counter(n["edit"] for r in recs for n in r["no_effect"]).most_common(25)
     s["limits"] = Counter(n["note"] for r in recs for n in r["limits"]).most_common(10)
-    s["gaps"] = Counter(g["gap"].lower() for r in recs for g in r["gaps"]).most_common(40)
     s["judge"] = dict(Counter(j["verdict"] for j in judged))
     s["seconds"] = mean(r["seconds"] for r in recs)
     return s
@@ -749,14 +754,15 @@ def summary(out: Path) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("stage", choices=("prepare", "roofs", "run", "judge", "summary"))
+    ap.add_argument("stage", choices=("prepare", "roofs", "looks", "draw", "run", "judge", "summary"))
     ap.add_argument("photos", nargs="*", type=Path, help="photos, or folders of <id>/photo.jpg")
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--rounds", type=int, default=4)
+    ap.add_argument("--rounds", type=int, default=8)
     ap.add_argument("--redo", action="store_true", help="run photos that already have a result again")
     ap.add_argument("--model", default=None, help="the vision model (describe.load_model; default its MODEL)")
     ap.add_argument("--roof-view", default=ROOF_VIEW, choices=("full", "crop", "box"),
                     help="what the roof pass shows of each part (vision.part_view)")
+    ap.add_argument("--no-site", action="store_true", help="the building alone, without the ground round it")
     ap.add_argument("--check", default="agree", choices=("agree", "full", "off"),
                     help="the photo-only check: act on the answers the form agrees with, on all, or skip it")
     args = ap.parse_args(argv)
@@ -768,10 +774,10 @@ def main(argv=None) -> int:
         print(json.dumps(summary(out), indent=1))
         return 0
     photos = photos_of(args.photos)
-    suffix = {"prepare": "photo", "run": "refine", "judge": "judge", "roofs": "read"}[args.stage]
-    if args.stage == "roofs":                          # readings that have no roof pass yet
+    suffix = {"prepare": "photo", "run": "refine", "judge": "judge", "roofs": "read", "looks": "read", "draw": "drawing"}[args.stage]
+    if args.stage in ("roofs", "looks"):               # readings that have no such pass yet
         todo = [p for p in photos if (out / f"{stem_of(p)}.read.json").is_file() and (
-            args.redo or "roofs" not in (_json(out / f"{stem_of(p)}.read.json") or {}))]
+            args.redo or args.stage not in (_json(out / f"{stem_of(p)}.read.json") or {}))]
     else:
         todo = [p for p in photos if args.redo or not (out / f"{stem_of(p)}.{suffix}.json").is_file()]
     if not todo:
@@ -798,14 +804,21 @@ def main(argv=None) -> int:
                 r = add_roofs(_json(out / f"{stem}.read.json"), vlm, load_photo(p), out / f"{stem}.read.json", mask,
                               args.roof_view)
                 print(f"{stem}: {r['seconds_roofs']} s, {r['roofs']}", flush=True)
+            elif args.stage == "looks":
+                from .describe import photo as load_photo
+                r = add_looks(_json(out / f"{stem}.read.json"), vlm, load_photo(p), out / f"{stem}.read.json")
+                print(f"{stem}: {r['seconds_looks']} s", flush=True)
+            elif args.stage == "draw":
+                r = add_drawing(stem, out, vlm)
+                print(f"{stem}: {r['seconds']} s, {dict(Counter(i['kind'] for i in r['items']))}", flush=True)
             elif args.stage == "prepare":
                 f = prepare(p, out, vlm, seg, args.roof_view)
                 print(f"{stem}: {time.time() - t:.0f} s, building {f['share']:.0%} of the photo, side {f['locate']['side']}, "
                       f"{len(f['openings'])} openings", flush=True)
             elif args.stage == "run":
                 print(f"{stem}:", flush=True)
-                r = refine_one(stem, out, vlm, args.rounds, check=args.check)
-                print(f"{stem}: {r['first']['combined']} -> {r['final']['combined']} in {r['seconds']} s, "
+                r = refine_one(stem, out, vlm, args.rounds, check=args.check, site=not args.no_site)
+                print(f"{stem}: {r['first']['measured'].get('total')} -> {r['final']['measured'].get('total')} in {r['seconds']} s, "
                       f"kept {r['kept']}", flush=True)
             else:
                 r = judge(stem, out, vlm)

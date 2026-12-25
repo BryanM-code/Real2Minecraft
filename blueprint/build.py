@@ -74,32 +74,43 @@ def _empty(c) -> bool:
 
 def _jet(m: dict, side: str, j) -> int:
     """How far out the wall on `side` stands at row j: a jettied mass's storeys over its first
-    each `jetty` blocks further out than the one below, on its `jetty_sides`."""
+    each `jetty` blocks further out than the one below, on its `jetty_sides`; a tapered mass's
+    walls `taper` blocks further in at their top than at their foot, evenly."""
+    taper = int(m.get("taper", 0))
+    if taper and j is not None:
+        return -min(taper, max(0, int(j)) * (taper + 1) // max(1, wall_rows(m)))
     jet = int(m.get("jetty", 0))
     if not jet or j is None or side not in m.get("jetty_sides", ("south",)):
         return 0
     return jet * sum(1 for f in m["floors"] if 0 < f <= j)
 
 
+def _stands_out(m: dict) -> bool:
+    """Whether the walls stand in different places on different rows (a jettied or tapered mass)."""
+    return bool(int(m.get("taper", 0)) or (int(m.get("jetty", 0)) and m.get("shape", "box") == "box"))
+
+
 def _top(m: dict) -> dict:
-    """The mass as its top storey stands: a jettied mass's roof and roof features sit on that."""
-    if not int(m.get("jetty", 0)):
+    """The mass as its top storey stands: a jettied or tapered mass's roof and roof features sit
+    on that."""
+    if not _stands_out(m):
         return m
     j = wall_rows(m) - 1
     x0, x1, z0, z1 = mass_bounds(m)
     x0, x1 = x0 - _jet(m, "west", j), x1 + _jet(m, "east", j)
     z0, z1 = z0 - _jet(m, "north", j), z1 + _jet(m, "south", j)
-    return dict(m, x=x0, z=z0, w=x1 - x0 + 1, d=z1 - z0 + 1, jetty=0)
+    return dict(m, x=x0, z=z0, w=x1 - x0 + 1, d=z1 - z0 + 1, jetty=0, taper=0)
 
 
 def footprint(m: dict, j=None) -> set:
-    """The (x, z) columns a mass stands on: its box, or the round / octagonal shape inside it;
-    with a row `j`, a jettied box's at that row."""
-    if j is not None and int(m.get("jetty", 0)) and m.get("shape", "box") == "box":
+    """The (x, z) columns a mass stands on: its box, or the round, octagonal or bowed shape inside
+    it (bowed: a box whose front curves out, its corners `bow` blocks behind its middle); with a
+    row `j`, a jettied or tapered mass's at that row."""
+    if j is not None and _stands_out(m):
         x0, x1, z0, z1 = mass_bounds(m)
         x0, x1 = x0 - _jet(m, "west", j), x1 + _jet(m, "east", j)
         z0, z1 = z0 - _jet(m, "north", j), z1 + _jet(m, "south", j)
-        return {(x, z) for x in range(x0, x1 + 1) for z in range(z0, z1 + 1)}
+        return footprint(dict(m, x=x0, z=z0, w=x1 - x0 + 1, d=z1 - z0 + 1, jetty=0, taper=0))
     x0, x1, z0, z1 = mass_bounds(m)
     shape = m.get("shape", "box")
     cells = set()
@@ -107,9 +118,18 @@ def footprint(m: dict, j=None) -> set:
     for x in range(x0, x1 + 1):
         for z in range(z0, z1 + 1):
             u, v = abs(x - cx) / rx, abs(z - cz) / rz
-            if shape == "box" or (shape == "round" and u * u + v * v <= 1.0) or (shape == "octagon" and u + v <= 1.45):
+            if shape == "box" or (shape == "round" and u * u + v * v <= 1.0) or (shape == "octagon" and u + v <= 1.45) \
+                    or (shape == "bowed" and z <= z1 - _bow(m, x)):
                 cells.add((x, z))
     return cells
+
+
+def _bow(m: dict, x: int) -> int:
+    """How many blocks behind its middle a bowed front stands at column `x`."""
+    if m.get("shape", "box") != "bowed":
+        return 0
+    s = abs(x - (m["x"] + (m["w"] - 1) / 2)) / (m["w"] / 2)
+    return int(round(int(m.get("bow", 0)) * (1 - math.sqrt(max(0.0, 1 - s * s)))))
 
 
 def perimeter(cells: set) -> dict:
@@ -122,6 +142,12 @@ def perimeter(cells: set) -> dict:
     return out
 
 
+def _set_back(m: dict, side: str, t: int, j) -> int:
+    """How far behind its wall's plane the front stands at column `t`, row `j` (a `recess`)."""
+    r = m.get("recess")
+    return r["d"] if r and side == "south" and j is not None and j < r["h"] and r["u"] <= t < r["u"] + r["w"] else 0
+
+
 def _along(m: dict, side: str, t: int, j=None):
     """(x, z) of the wall column `t` blocks from the wall's left end, seen from outside
     (round masses: the outermost column of their shape there), or None; at row `j` a jettied
@@ -129,9 +155,9 @@ def _along(m: dict, side: str, t: int, j=None):
     x0, x1, z0, z1 = mass_bounds(m)
     if m.get("shape", "box") == "box":
         x, z = {"south": (x0 + t, z1), "north": (x1 - t, z0), "east": (x1, z1 - t), "west": (x0, z0 + t)}[side]
-        off = _jet(m, side, j)
+        off = _jet(m, side, j) - _set_back(m, side, t, j)
         return (x + OUT[side][0] * off, z + OUT[side][1] * off) if off else (x, z)
-    cells = footprint(m)
+    cells = footprint(m, j)
     if side in ("south", "north"):
         x = x0 + t if side == "south" else x1 - t
         zs = [z for (cx, z) in cells if cx == x]
@@ -147,11 +173,19 @@ def local(m: dict, side: str, t: int, j: int, o: int) -> tuple:
     x0, x1, z0, z1 = mass_bounds(m)
     y = m["y"] + j
     o += _jet(m, side, j)                               # a jettied storey's wall stands out
+    if side == "south":
+        o -= _bow(m, x0 + t)                            # a bowed front's columns stand back
     return {"south": (x0 + t, y, z1 + o), "north": (x1 - t, y, z0 - o),
             "east": (x1 + o, y, z1 - t), "west": (x0 - o, y, z0 + t)}[side]
 
 
 # --- masses -----------------------------------------------------------------------------
+
+def wall_block(m: dict, mats: dict, j: int) -> str:
+    """The wall's block at row `j`: the `lower_wall`'s below its top row."""
+    low = m.get("lower_wall")
+    return low["block"] if low and j < low["rows"] else mats["wall"]
+
 
 def _mass(cv: Canvas, m: dict, mats: dict) -> None:
     y0, rows, mid = m["y"], wall_rows(m), m["id"]
@@ -161,7 +195,7 @@ def _mass(cv: Canvas, m: dict, mats: dict) -> None:
     if m.get("open"):
         _open_mass(cv, m, mats, cells, edge)
         return
-    if int(m.get("jetty", 0)) and box:
+    if _stands_out(m):
         _jetty_mass(cv, m, mats)
         return
     for (x, z), sides in edge.items():
@@ -169,16 +203,44 @@ def _mass(cv: Canvas, m: dict, mats: dict) -> None:
         corner = box and len(sides) == 2 and m["corner_trim"]
         for y in range(y0, y0 + rows):
             role = "wall_base" if y - y0 < base else "trim" if corner else "wall"
-            cv.put((x, y, z), "full", mats[role], ("wall", mid),
+            cv.put((x, y, z), "full", mats[role] if role != "wall" else wall_block(m, mats, y - y0), ("wall", mid),
                    label={"wall_base": "base", "trim": "trim", "wall": "wall"}[role])
     for f in m["floors"]:
         for x, z in cells:
             if (x, z) not in edge:
                 cv.put((x, y0 + f, z), "full", mats["floor"], ("floor", mid))
+    if m.get("recess"):
+        _recess(cv, m, mats)
+
+
+def _recess(cv: Canvas, m: dict, mats: dict) -> None:
+    """Part of the front's lowest rows moved back under the storey above: the wall `d` blocks
+    behind, cheeks at its ends (none where it runs to the building's corner), a ceiling, posts."""
+    r, y0, mid = m["recess"], m["y"], m["id"]
+    x0, x1, _, z1 = mass_bounds(m)
+    a, b, zb = x0 + r["u"], x0 + r["u"] + r["w"] - 1, z1 - r["d"]
+    posts = {x0 + int(t) for t in r.get("posts") or []}
+    for x in range(a, b + 1):
+        for j in range(r["h"]):
+            for z in range(zb + 1, z1 + 1):
+                if j > 0:
+                    cv.put((x, y0 + j, z), "air", None, None)
+            if j == 0:
+                cv.put((x, y0, z1), "full", mats["wall_base"], ("floor", mid))
+            cv.put((x, y0 + j, zb), "full", mats["wall_base"] if j < m["plinth"]["south"] else wall_block(m, mats, j),
+                   ("wall", mid), label="wall")
+            if x in posts and j > 0:
+                cv.put((x, y0 + j, z1), "full", mats["column"], ("wall", mid), label="trim")
+        for z in range(zb + 1, z1):
+            cv.put((x, y0 + r["h"], z), "full", mats["trim"], ("floor", mid))
+    for x, corner in ((a - 1, a == x0), (b + 1, b == x1)):
+        for z in range(zb + 1, z1) if not corner else ():
+            for j in range(r["h"]):
+                cv.put((x, y0 + j, z), "full", wall_block(m, mats, j), ("wall", mid), label="wall")
 
 
 def _rings(m: dict) -> dict:
-    """{row: (cells, perimeter)} of a jettied mass, each storey's own."""
+    """{row: (cells, perimeter)} of a jettied or tapered mass, each row's own."""
     out, seen = {}, {}
     for j in range(wall_rows(m)):
         key = tuple(_jet(m, s, j) for s in ("south", "north", "east", "west"))
@@ -190,16 +252,17 @@ def _rings(m: dict) -> dict:
 
 
 def _jetty_mass(cv: Canvas, m: dict, mats: dict) -> None:
-    """A jettied mass: each storey's walls on its own footprint, a beam (trim) under the strip a
-    storey stands out over the one below, floors right out to its walls."""
+    """A jettied or tapered mass: each row's walls on its own footprint, a beam (trim) under the
+    strip a storey stands out over the one below, floors right out to its walls."""
     y0, mid = m["y"], m["id"]
+    box = m.get("shape", "box") == "box"
     rings = _rings(m)
     for j, (cells, edge) in rings.items():
         for (x, z), sides in edge.items():
             base = max(m["plinth"][s] for s in sides)
-            corner = len(sides) == 2 and m["corner_trim"]
+            corner = box and len(sides) == 2 and m["corner_trim"]
             role = "wall_base" if j < base else "trim" if corner else "wall"
-            cv.put((x, y0 + j, z), "full", mats[role], ("wall", mid),
+            cv.put((x, y0 + j, z), "full", mats[role] if role != "wall" else wall_block(m, mats, j), ("wall", mid),
                    label={"wall_base": "base", "trim": "trim", "wall": "wall"}[role])
     for f in m["floors"]:
         cells, edge = rings.get(f, rings[0])
@@ -251,7 +314,7 @@ def _clear_insides(cv: Canvas, masses: list) -> None:
     """Inside every mass (above its base row, below its eave) nothing but its own floors:
     the ground it is dug into goes, and so do other masses' walls (masses join as a union)."""
     for m in masses:
-        cells = footprint(m)
+        cells = footprint(m, wall_rows(m) - 1) if int(m.get("taper", 0)) else footprint(m)
         inner = cells - set(perimeter(cells))
         y0, top, mid = m["y"], m["y"] + wall_rows(m), m["id"]
         for x, z in inner:
@@ -507,8 +570,8 @@ def _roof(cv: Canvas, m: dict, mats: dict) -> dict:
             pc["shape"] = "full"
         for y in range(m["y"] + wall_rows(m), pc["low"]):
             cv.put((x, y, z), "full", mats["wall"], ("wall", mid), _empty)
-    if t == "gable" and r.get("gable_end") == "stepped":
-        _stepped_gables(cv, m, pieces, mats)
+    if t == "gable" and r.get("gable_end") in ("stepped", "curved"):
+        _stepped_gables(cv, m, pieces, mats, r["gable_end"] == "curved")
     if int(r.get("gablet", 0)) > 0 and t in ("hip", "pagoda"):
         for (x, z), pc in pieces.items():                   # under a gablet column, down to the end slope
             for dx, dz in OUT.values():
@@ -529,9 +592,11 @@ def _roof(cv: Canvas, m: dict, mats: dict) -> dict:
     return pieces
 
 
-def _stepped_gables(cv: Canvas, m: dict, pieces: dict, mats: dict) -> None:
+def _stepped_gables(cv: Canvas, m: dict, pieces: dict, mats: dict, curved: bool = False) -> None:
     """Crow-stepped gables: each end wall rises above the roof in steps two blocks wide,
-    every step one block above the roof at its inner column and capped with a slab."""
+    every step one block above the roof at its inner column and capped with a slab. `curved`:
+    the wall's edge a bell curve instead (a Dutch or baroque gable), hollow at the shoulders
+    and round at the top, on the south and east ends as on the others."""
     x0, x1, z0, z1 = mass_bounds(m)
     along_x = m["roof"]["ridge"] == "z"                     # the gable ends face south and north
     for end in ((z0, z1) if along_x else (x0, x1)):
@@ -545,10 +610,15 @@ def _stepped_gables(cv: Canvas, m: dict, pieces: dict, mats: dict) -> None:
             d = min(i, n - 1 - i)
             inner = min((d // 2) * 2 + 1, (n - 1) // 2)
             h = top[inner if i <= (n - 1) / 2 else n - 1 - inner] + 1
+            if curved:
+                s, rise = min(1.0, 2.0 * d / max(1, n - 1)), max(top) - min(top)
+                bell = 0.55 * s ** 2.2 if s < 0.5 else 0.12 + 0.88 * math.sqrt(max(0.0, 1 - ((1 - s) / 0.55) ** 2))
+                h = max(top[i] + 1, min(top) + 1 + round((rise + 1) * bell))
             for y in range(top[i], h + 1):
                 p = (c, y, end) if along_x else (end, y, c)
                 cv.put(p, "full", mats["wall"], ("wall", m["id"]))
-            cv.put((c, h + 1, end) if along_x else (end, h + 1, c), "slab_bottom", mats["cap"], ("roof", m["id"]),
+            cv.put((c, h + 1, end) if along_x else (end, h + 1, c), "slab_bottom",
+                   mats["trim"] if curved and shape_ok("slab_bottom", mats["trim"]) else mats["cap"], ("roof", m["id"]),
                    _empty)
 
 
@@ -583,16 +653,18 @@ def _window(cv: Canvas, m: dict, o: dict, mats: dict) -> None:
                 cv.put((x, base + j, z), "stairs_top_" + facing, mats["frame"], ("frame", mid), _mine(mid))
             elif inside and t - u not in mullions:
                 cv.put((x, base + j, z), "pane", mats["window"], ("open", mid), _mine(mid), label="window")
-            elif inside or o["frame"]:
+            elif inside or o["frame"] is True or (o["frame"] == "top" and j == y + h and u <= t < u + w):
                 cv.put((x, base + j, z), "full", mats["frame"], ("frame", mid), _mine(mid))
     if o["sill"]:
-        for t in range(u - 1, u + w + 1):
+        # as wide as the frame; without one, as wide as the glass
+        for t in range(u - 1, u + w + 1) if o["frame"] is True else range(u, u + w):
             xz = _along(m, side, t, o["y"])
             if xz is not None:
                 cv.put((xz[0] + dx, base + y - 1, xz[1] + dz), "stairs_top_" + BACK[side], mats["sill"], ("out", mid),
                        _empty)
     if o["shutters"]:
-        for t in (u - 1, u + w):
+        # one of a pair has only its outer one
+        for t in ({"left": (u - 1,), "right": (u + w,)}.get(o["shutters"], (u - 1, u + w))):
             xz = _along(m, side, t, o["y"])
             if xz is None:
                 continue
@@ -653,10 +725,14 @@ def _door(cv: Canvas, m: dict, o: dict, mats: dict) -> None:
         if u <= t < u + w:                                  # the upper half is derived on writing
             cv.put((x, base + y, z), "door_" + side, mats["door"], ("open", mid), _mine(mid), label="door")
             cv.put((x, base + y + 1, z), "air", None, None, _mine(mid))
+            for j in range(2, o["h"]):                      # a tall door: its colour goes on, glass at its top
+                glass = j == o["h"] - 1 and o["h"] >= 4
+                cv.put((x, base + y + j, z), "pane" if glass else "full", mats["window" if glass else "door"], ("open", mid),
+                       _mine(mid), label="door")
             if o["frame"]:
-                cv.put((x, base + y + 2, z), "full", mats["frame"], ("frame", mid), _mine(mid))
+                cv.put((x, base + y + o["h"], z), "full", mats["frame"], ("frame", mid), _mine(mid))
         elif o["frame"]:
-            for j in range(y, y + 3):
+            for j in range(y, y + o["h"] + 1):
                 cv.put((x, base + j, z), "full", mats["frame"], ("frame", mid), _mine(mid))
 
 
@@ -673,9 +749,10 @@ def _garage(cv: Canvas, m: dict, o: dict, mats: dict) -> None:
         for j in range(y, y + h + 1):
             if u <= t < u + w and j < y + h:
                 if cv.put((x, base + j, z), "air", None, None, _mine(mid)):
-                    cv.put((x - dx, base + j, z - dz), "full", mats["garage"], ("open", mid),
+                    light = o["lights"] and h >= 4 and j == y + h - 2 and 0 < t - u < w - 1
+                    cv.put((x - dx, base + j, z - dz), "pane" if light else "full", mats["window" if light else "garage"], ("open", mid),
                            lambda c: c is None or c[2][0] in ("site", "floor"), label="garage")
-            elif o["frame"]:
+            elif o["frame"] is True or o["frame"] == "top" and u <= t < u + w:
                 cv.put((x, base + j, z), "full", mats["frame"], ("frame", mid), _mine(mid))
 
 

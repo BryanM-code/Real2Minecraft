@@ -40,7 +40,7 @@ download by themselves the first time they are used.
 r2m_measure\Scripts\python -m blueprint.photo C:\path\to\house.jpg --out outputs\house --model qwen3.8-27b
 ```
 
-About 6 minutes later the `--out` folder holds `build.schem` (the build, for Minecraft
+About 7 minutes later the `--out` folder holds `build.schem` (the build, for Minecraft
 1.21.11), `view_*.png` (pictures of it from four sides), `<photo name>\final.png` (the build
 seen from the photo's angle; `first.png` is before the corrections) and `blueprint.json` (the
 description it was built from). To place it with WorldEdit, copy `build.schem` to
@@ -49,7 +49,7 @@ description it was built from). To place it with WorldEdit, copy `build.schem` t
 - Without `--model qwen3.8-27b`, the smaller Qwen3.5-9B reads the photo, and llama.cpp isn't
   needed.
 - `--rounds 0` skips the corrections (faster); `--no-measure` uses typical sizes instead of
-  measuring the photo.
+  measuring the photo; `--no-site` leaves out the ground, drive and planting.
 - Photos work best when they show the whole building, roof and ground included, with little
   in front of it.
 - Give each photo its own `--out` folder: steps already done there are skipped.
@@ -82,29 +82,42 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
 
 1. **Read** (`describe.py`, `vision.py`): a local vision model (Qwen) names the kind of
    building, its style and its parts (each part's size, storeys and roof), one question at a
-   time, and boxes the building, its windows and its doors.
+   time; says what each part looks like (its wall, ground floor, roof and trim, its windows and
+   columns) and which features the building has; and boxes the building, its windows and doors.
+   Then it traces the front (`drawing.py`): walls of one material, gables, porch roofs, posts,
+   shutters, chimneys, and the drive, path, hedges and fences on the ground. Code drops outlines
+   that cannot be true, looks for spots whose colour is off, and asks about those close up.
 2. **Find the building** (`segment.py`): a segmentation model (EoMT) picks out the building's
    pixels, leaving out trees, cars and sky.
 3. **Measure** (`measure.py`): MapAnything turns the photo into 3D points in metres, giving
-   the building's size and where each window and door sits.
-4. **Compose** (`compose.py`, `facade.py`, `styles.py`): all of that becomes a blueprint (parts,
-   roofs, openings, materials by style); anything the builder can't do is listed as a conflict.
+   the building's size and its place in front of the camera.
+4. **Compose** (`compose.py`, `facade.py`, `styles.py`, `materials.py`): all of that becomes a
+   blueprint (parts, roofs, openings); each part's blocks are matched to the material and colour
+   the model named and to the photo's own pixels; anything the builder can't do is listed as a
+   conflict.
 5. **Build** (`build.py`, `parts.py`, `minecraft/`): the blueprint becomes blocks and a
    `.schem` file.
-6. **Check and correct** (`refine.py`, `score.py`, `edits.py`, `render.py`): the build is drawn
-   from the photo's angle and compared with the photo (outline, proportions, roof line,
-   windows, colours, and the vision model's opinion). Corrections are kept only when they help.
+6. **Check and correct** (`refine.py`, `camera.py`, `score.py`, `edits.py`): the photo's camera
+   and the building's height, depth and width are fitted together to the photo's outline, and each
+   window and door goes on the wall its box covers seen through that camera. So does what was
+   traced (`front.py`): patches of brick or stone, porches, set-back entries, shutters, extra
+   gables. A kind of outline the build matches the photo clearly better without is left out. The
+   build is drawn through that camera and compared with the photo (outline,
+   proportions, roof line, windows, colours), and the vision model answers questions about the
+   photo that the code checks the build against. A correction is kept only when it helps the
+   measures it should change. The vision model never grades a build: shown one, it likes nearly
+   all of them. Last, the ground the photo shows is laid round the build.
 
 The code is in `blueprint/`, and `photo.py` runs the whole chain.
 
 ## Blueprints
 
 A blueprint is a JSON description of a building, about 200 values for a house: `materials`
-(the block for each role), `masses` (boxes, round or octagonal towers and open frames, each
-with storeys and a roof: gable, hip, mansard, gambrel, dome, spire, pagoda...), `openings`
-(windows, doors, arches), `features` (chimneys, porches, balconies, dormers, bay windows and
-more) and `site` (ground, bushes, trees). `blueprint/spec.py` is the full reference. You can
-write one by hand and build it:
+(the block for each role), `masses` (boxes, round or octagonal towers, fronts that curve out
+and open frames, each with its own walls, storeys and a roof: gable, hip, mansard, gambrel, dome,
+spire, pagoda...), `openings` (windows, doors, arches), `features` (chimneys, porches, balconies,
+dormers, bay windows and more) and `site` (ground, bushes, trees). `blueprint/spec.py` is
+the full reference. You can write one by hand and build it:
 
 ```
 r2m_measure\Scripts\python -m blueprint blueprint\examples\cottage.json --out outputs\cottage --render
@@ -114,34 +127,29 @@ r2m_measure\Scripts\python -m blueprint blueprint\examples\cottage.json --out ou
 
 On 50 photos of all kinds of buildings, labelled by hand, the vision model reads the roofs of
 138 of 157 parts right, and the parts themselves (how many, which is tallest, where they stand)
-161 times in 185. On 84 new photos, every photo gave a build; the checking loop raised the
-average build-to-photo score from 0.48 to 0.54 and kept at least one correction on 61 of them.
+161 times in 185. Its main wall material is right on 89 of 92 photos. All 134 test photos give a
+build. Their average build-to-photo score is 0.58 (1 would be a perfect match). The score
+hardly sees colours, porches or shutters, so compare the pictures too. Windows, proportions and outlines
+come closest; ornament and unusual shapes are the weakest.
 
 ## Limitations
 
 - **One photo, one view.** The back, and any side the photo doesn't show, is guessed.
-- **Builds are made from a fixed set of parts:** boxes, round and octagonal towers, and a range
-  of roofs and features. Other shapes, like curved or wedge-shaped towers, become the nearest
-  parts, and carvings and ornament are left out.
+- **Builds are made from a fixed set of parts:** boxes, round, octagonal and tapering towers,
+  curved fronts, and a range of roofs and features. Other shapes, like wedge-shaped towers, become
+  the nearest parts, and carvings and ornament are left out.
 - **Tall and distant buildings are hard to size.** When the building is small in the photo or
   seen steeply from below, its size can be far off: a skyscraper photographed from the street
   comes out squat. Photos taken from below also make the previews look up at the build from
   under the ground.
-- **Colours are close, not exact.** The vision model names each colour (red, white, grey...)
-  and the builder picks a block for that name.
-- **Floors are always spruce planks**, which show through the windows of glass towers as brown
-  stripes.
+- **Colours are close, not exact.** They are matched to the nearest of a set of blocks that look
+  right as walls or roofs.
 - **Some things are misread:** gambrel roofs are sometimes read as plain gables and rows of
   attached houses as one house, and jettied upper floors are missed.
 
 ## What's next
 
-The next work is on the building step:
-
-- **More shapes and detail:** curved and angled walls, wedge-shaped towers, and finer
-  decoration on the walls.
-- **Materials that suit the building:** stone floors for towers and offices, and blocks
-  matched more closely to the photo's colours.
+- **More shapes and detail:** angled walls, wedge-shaped towers, and finer decoration.
 - **Better sizes for tall and distant buildings**, so skyscrapers keep their height.
 
 ## Tests

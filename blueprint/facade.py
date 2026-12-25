@@ -1,12 +1,11 @@
-"""Windows, doors and garage doors where the photo has them. MapAnything's points place each
-of the vision model's boxes on the building (`measure.opening_positions`: its wall, how far
-along it and how high up it, as fractions); `place_openings_3d` puts each on the build's wall
-at the same fractions (across the front by the building's width, on the part that is there;
-along a side wall by that wall's length; up by its wall from foot to eave, or to a gable
-facing the front), snapped to whole blocks at the heights a builder would use. The openings
-compose spread evenly by count are replaced on every wall the photo shows; the walls it does
-not show keep theirs. What cannot be placed (no wall there, a clash) is reported; garage doors
-that do not fit a side wall make it longer rather than being dropped.
+"""Windows, doors and garage doors where the photo has them. `place_openings` looks at each of the
+vision model's boxes through the photo's camera and puts it on the build's wall it covers.
+Without boxes in the building's frame, `place_openings_3d` uses where MapAnything's points put
+them (`measure.opening_positions`: the wall, how far along it and how high up it, as fractions).
+Both snap to whole blocks at the heights a builder would use. The openings compose spread evenly
+by count are replaced on every wall the photo shows; the walls it does not show keep theirs. What
+cannot be placed (no wall there, a clash) is reported; garage doors that do not fit a side wall
+make it longer rather than being dropped.
 
 `fractions` gives a build's openings in the same terms, for the scores (`score.match3d`).
 """
@@ -208,14 +207,130 @@ def place_openings_3d(bp: dict, openings: list, side_seen: str | None = None, ga
         j = (foot - m["y"]) + up * (top - foot)
         hb = hh * (top - foot)
         length = m["w"] if side == "south" else m["d"]
-        o_new = _snap(kind, m, side, t - wb / 2, t + wb / 2, j - hb / 2, j + hb / 2, length, wall_rows(m))
+        o_new = _snap(kind, m, side, t - wb / 2, t + wb / 2, j - hb / 2, j + hb / 2, length, wall_rows(m),
+                      _look(bp, m["id"], side))
         if o_new:
             new.append(o_new)
         else:
             lost.append(f"{kind} on {m['id']}'s {side} wall at row {j:.0f}: above its walls (in the roof)")
+    return _finish(bp, new, lost, side_seen)
+
+
+def _rays(boxes: list, b: dict, cam: dict) -> list:
+    """For each box (x0, y0, x1, y1 as fractions of the building's frame in the photo) a function
+    of a point in it (0-1 across, 0-1 down) that gives (camera position, direction) in the build's
+    world: the frame is the build's outline through `cam`, as the scores lay one over the other."""
+    from . import camera
+    seen = b.setdefault("sights", {})                  # the build's outline through a camera, once
+    key = tuple(sorted((k, float(v)) for k, v in cam.items() if isinstance(v, (int, float))))
+    if key not in seen:
+        occ = b["shape"] > 0
+        ax = camera.axes(cam, *camera.frame(occ))
+        u, v, _ = camera.project(camera.surface_points(occ), ax)
+        seen[key] = ax, float(u.min()), float(np.ptp(u)), float(v.max()), float(np.ptp(v))
+    (pos, right, up, n), u0, du, v1, dv = seen[key]
+    start = pos + np.array(b["origin"], float)
+
+    def ray(box, s, t):
+        fx, fy = box[0] + (box[2] - box[0]) * s, box[1] + (box[3] - box[1]) * t
+        return start, right * (u0 + fx * du) + up * (v1 - fy * dv) - n
+    return [lambda s, t, box=box: ray(box, s, t) for box in boxes]
+
+
+def _on_plane(at: tuple, m: dict, side: str) -> tuple | None:
+    """(t along, rows up, distance) where a ray meets a wall's plane; None when it does not."""
+    pos, d = at
+    k = 2 if side == "south" else 0
+    plane = {"south": m["z"] + m["d"], "east": m["x"] + m["w"], "west": m["x"]}[side]
+    if m.get("shape", "box") in ("round", "octagon"):   # a curved wall is on average a little behind its box
+        plane -= 0.15 * m["d"] * (-1 if side == "west" else 1)
+    if abs(d[k]) < 1e-6 or (plane - pos[k]) / d[k] <= 0:
+        return None
+    far = (plane - pos[k]) / d[k]
+    p = pos + d * far
+    t = {"south": p[0] - m["x"], "east": m["z"] + m["d"] - p[2], "west": p[2] - m["z"]}[side]
+    return float(t), float(p[1] - m["y"]), float(far)
+
+
+def lander(bp: dict, b: dict, cam: dict):
+    """A function that puts a box of the photo (fractions of the building's frame) on the build's
+    walls as seen through `cam`: {"mass", "side", "t0", "t1" (along the wall), "j0", "j1" (rows up),
+    "votes"} of the wall most of its nine sample points fall on, or None where no wall is."""
+    index = {m["id"]: k for k, m in enumerate(bp["masses"])}
+    sides = ("south", "west") if cam["yaw"] > 0 else ("south", "east")
+    walls = [(m, s) for m in bp["masses"] if not m.get("open") for s in sides
+             if s == "south" or m.get("shape", "box") == "box"]
+
+    def land(box):
+        ray, votes = _rays([box], b, cam)[0], {}
+        for s in (0.2, 0.5, 0.8):
+            for t in (0.2, 0.5, 0.8):
+                at, hits = ray(s, t), []
+                for k, (m, side) in enumerate(walls):
+                    p = _on_plane(at, m, side)
+                    length = m["w"] if side == "south" else m["d"]
+                    if p and 0 <= p[0] <= length and 0 <= p[1] <= _column(b, index[m["id"]], m, side, p[0])[1] - m["y"]:
+                        hits.append((p[2], k))
+                if hits:
+                    k = min(hits)[1]
+                    votes[k] = votes.get(k, 0) + 1
+        if not votes:
+            return None
+        best = max(votes, key=votes.get)
+        m, side = walls[best]
+        got = on_wall(ray, m, side)
+        return dict(got, votes=votes[best]) if got else None
+    return land
+
+
+def on_wall(ray, m: dict, side: str) -> dict | None:
+    """Where a box (`_rays`) lies on one wall's plane, its ends kept on the wall; None when it is off it."""
+    ends = [_on_plane(ray(s, t), m, side) for s, t in ((0, 0.5), (1, 0.5), (0.5, 1), (0.5, 0))]
+    if None in ends:
+        return None
+    length = m["w"] if side == "south" else m["d"]
+    t0, t1 = sorted((ends[0][0], ends[1][0]))
+    t0, t1 = max(0.0, t0), min(float(length), t1)
+    return {"mass": m, "side": side, "t0": t0, "t1": t1, "j0": ends[2][1], "j1": ends[3][1]} if t1 > t0 else None
+
+
+def place_openings(bp: dict, boxes: list, cam: dict, side_seen: str | None = None, garages: bool = True,
+                   lofts: bool = False) -> tuple:
+    """(blueprint, notes): `place_openings_3d` with the photo's camera instead of MapAnything's
+    points: `boxes` ([{"label", "box" as fractions of the building's frame}]) are looked at through
+    `cam`, and each opening goes on the wall its box covers, where it covers it. `lofts`: a door
+    upstairs is a closed one (a barn's)."""
+    from .build import build
+    bp = load(copy.deepcopy(bp))
+    b = build(bp)
+    index = {m["id"]: k for k, m in enumerate(bp["masses"])}
+    land, new, lost = lander(bp, b, cam), [], []
+    for o in boxes:
+        at = land(o["box"])
+        if at is None:
+            lost.append(f"{o['label']} at {o['box'][0]:.2f}, {o['box'][1]:.2f} of the photo's building: no wall there")
+            continue
+        m, side, t0, t1, j0, j1 = (at[k] for k in ("mass", "side", "t0", "t1", "j0", "j1"))
+        length = m["w"] if side == "south" else m["d"]
+        rows = wall_rows(m)
+        kind = kind_of({"label": o["label"], "up": (j0 + j1) / 2 / rows, "h": (j1 - j0) / rows, "w_m": t1 - t0,
+                        "h_m": j1 - j0}, garages)
+        top = _column(b, index[m["id"]], m, side, (t0 + t1) / 2)[1] - m["y"]
+        o_new = _snap(kind, m, side, t0, t1, j0, j1, length, rows, _look(bp, m["id"], side), top)
+        if o_new and lofts and kind == "door" and o_new["kind"] == "window" and o_new["w"] >= 2:
+            mats = dict(bp["materials"], **(m.get("materials") or {}))      # a hayloft's door: boards, not glass
+            o_new = {**{k: o_new[k] for k in ("mass", "side", "u", "y", "w", "h")}, "kind": "panel", "material": mats["trim"]}
+        if o_new:
+            new.append(o_new)
+        else:
+            lost.append(f"{kind} on {m['id']}'s {side} wall at row {(j0 + j1) / 2:.0f}: above its walls (in the roof)")
+    return _finish(bp, new, lost, side_seen)
+
+
+def _finish(bp: dict, new: list, lost: list, side_seen: str | None) -> tuple:
+    """The located openings made to fit together and put in place of the build's own."""
     grown = _fit_garages(bp, new)
-    if grown:
-        b = build(bp)
+    new, joined = _settle(new, {m["id"]: m for m in bp["masses"]})
     tidy = _tidy(new)
     for o in new:
         if o not in tidy:
@@ -234,14 +349,15 @@ def place_openings_3d(bp: dict, openings: list, side_seen: str | None = None, ga
     clear = []
     for o in tidy:
         if any(a["mass"] == o["mass"] and a["side"] == o["side"] and o["u"] < a["u"] + a["w"] and a["u"] < o["u"] + o["w"]
-               and o["y"] < a["y"] + a["h"] and a["y"] < o["y"] + o["h"] for a in arches):
+               and o["y"] < a["y"] + a["h"] and a["y"] < o["y"] + o.get("h", 2) for a in arches):
             lost.append(f"{o['kind']} on {o['mass']}'s {o['side']} wall at {o['u']}: in an arch (the wall behind it)")
         else:
             clear.append(o)
     tidy = clear
-    bp["openings"] = keep + tidy
+    from .compose import clear_of_clocks
+    bp["openings"] = clear_of_clocks(keep + tidy, bp.get("features", []), bp["masses"])
     placed = {k: sum(1 for o in tidy if o["kind"] == k) for k in ("window", "door", "garage")}
-    return bp, {"placed": placed, "lost": lost, "grown": grown}
+    return bp, {"placed": placed, "lost": lost, "grown": grown, "joined": joined}
 
 
 def photo_fractions(openings: list, garages: bool = True) -> list:
@@ -326,12 +442,15 @@ def _fit_garages(bp: dict, new: list) -> list:
     return grown
 
 
-def _snap(kind: str, m: dict, side: str, t0: float, t1: float, j0: float, j1: float, length: int, rows: int):
+def _snap(kind: str, m: dict, side: str, t0: float, t1: float, j0: float, j1: float, length: int, rows: int,
+          look: dict | None = None, top: int | None = None):
     """An opening on a wall from its extent in wall units (t along, j up): whole blocks,
     inside the wall, and at the heights a builder would put it: a window in the window band
     of the storey it is in, a door on the ground floor (one wholly on an upper floor, a
     balcony's, as a window there), a garage door at the foot of the wall (below the floor
-    above it); None for a window above the wall's top (in a gable)."""
+    above it); a window several storeys tall as tall as it is; one in a gable (the wall there goes on up
+    to row `top`) where it is; None for one above that. `look`: the style, frame and shutters its
+    part's windows have."""
     sh = int(m.get("storey_h") or 5)
     floors = sorted(int(f) for f in (m.get("floors") or [0]))
     width = t1 - t0
@@ -339,36 +458,134 @@ def _snap(kind: str, m: dict, side: str, t0: float, t1: float, j0: float, j1: fl
         w = max(3, min(length - 2, int(round(width))))
         h = max(3, min(rows - 1, int(round(j1 - max(0.0, j0))), sh - 1 if len(floors) > 1 else sh))
         u = max(0, min(length - w, int(round((t0 + t1) / 2 - w / 2))))
-        return {"mass": m["id"], "side": side, "kind": "garage", "u": u, "y": 0, "w": w, "h": h}
+        return {"mass": m["id"], "side": side, "kind": "garage", "u": u, "y": 0, "w": w, "h": h, "frame": "top",
+                "lights": h >= 4 and w <= 8}             # a house's has a row of small panes near its top
     jc = (j0 + j1) / 2
     floor = max([f for f in floors if f <= jc] or floors[:1])
     if kind == "door" and floor > floors[0] and j0 > floor:
         kind = "window"                                # a door upstairs (a balcony's): a tall window there
-    if kind == "door":                                 # always 2 high, on the ground floor
+    if kind == "door":                                 # on the ground floor, as tall as it is
         floor = floors[0]
         w = 2 if width >= 1.6 else 1
         u = max(1, min(length - w - 1, int(round((t0 + t1) / 2 - w / 2))))
-        return {"mass": m["id"], "side": side, "kind": "door", "u": u, "y": max(1, min(rows - 3, floor + 1)), "w": w}
+        return {"mass": m["id"], "side": side, "kind": "door", "u": u, "y": max(1, min(rows - 3, floor + 1)), "w": w,
+                "h": max(2, min(int(round(j1 - max(0.0, j0))), sh - 2, rows - 3 - floor, 5))}
     sill = 2 if sh >= 6 else 1
     y = floor + sill
     h = max(2, min(int(round(j1 - j0)), sh - sill - 1, rows - 1 - y))
-    if h < 1 or y + h > rows - 1:
+    if j1 - j0 >= 1.6 * sh:                            # one window up several storeys: from the storey it starts in
+        y = min(floors, key=lambda f: abs(f + sill - j0)) + sill
+        h = max(2, min(int(round(j1)), rows - 1) - y)
+    elif top is not None and jc > rows and (top < rows + 3 or jc > top):
+        return None
+    elif top is not None and jc > rows:
+        h = max(2, min(int(round(j1 - j0)), top - rows - 1))
+        y = max(rows, min(int(round(jc - h / 2)), top - 1 - h))
+        look = dict(look or {}, shutters=False)
+    elif top is not None and y + h > rows - 1:         # a top storey lower than the others
+        h = min(h, max(2, rows - 2))
+        y = rows - 1 - h
+    if h < 1 or y < 0 or y + h > max(rows - 1, top or 0):
         return None
     w = max(1, min(int(round(width)), length - 2))
     u = max(1, min(length - 1 - w, int(round((t0 + t1) / 2 - w / 2))))
-    return {"mass": m["id"], "side": side, "kind": "window", "u": u, "y": y, "w": w, "h": h}
+    return {"mass": m["id"], "side": side, "kind": "window", "u": u, "y": y, "w": w, "h": h,
+            "t": [t0, t1], **(look or {})}
+
+
+def _look(bp: dict, mid: str, side: str) -> dict:
+    """How a wall's windows look as compose drew them (their style, frame and shutters), for the
+    ones put there from the photo: the most common on that wall, else on that mass."""
+    ws = [o for o in bp["openings"] if o["kind"] == "window" and o["mass"] == mid]
+    ws = [o for o in ws if o["side"] == side] or [o for o in ws if o["side"] == "south"] or ws
+    out = {"frame": (bp.get("meta") or {}).get("window_frame", True)}
+    if next((m.get("shape", "box") for m in bp["masses"] if m["id"] == mid), "box") != "box":
+        out["sill"] = False
+    if ws:
+        styles = [o.get("style", "rect") for o in ws]
+        out["style"] = max(sorted(set(styles)), key=styles.count)
+        if side == "south":
+            out["shutters"] = any(o.get("shutters") for o in ws)
+    return out
+
+
+def _settle(openings: list, by_id: dict) -> tuple:
+    """(openings, how many were joined): each wall's windows floor by floor made to stand side by
+    side as a builder would draw them, none dropped: a row's windows share one height, nearly
+    equal widths become equal, neighbours that touch once in whole blocks are moved and narrowed
+    until a block of wall is between them, and only where the wall has no room for that joined
+    into one wide window with a mullion between them."""
+    out = [o for o in openings if o["kind"] != "window"]
+    rows = {}
+    for o in openings:
+        if o["kind"] == "window":
+            rows.setdefault((o["mass"], o["side"], o["y"]), []).append(o)
+    joined = 0
+    for (mid, side, y), ws in rows.items():
+        m = by_id[mid]
+        length = m["w"] if side in ("south", "north") else m["d"]
+        ws.sort(key=lambda o: sum(o["t"]))
+        hs = sorted(o["h"] for o in ws)
+        h = hs[len(hs) // 2]
+        wid = sorted(o["w"] for o in ws)[len(ws) // 2]
+        for o in ws:
+            if abs(o["h"] - h) <= 1:
+                o["h"] = h
+            if abs(o["w"] - wid) <= 1:
+                o["w"] = wid
+        # doors and garage doors on the same rows keep their place: the windows go between them
+        walls = sorted((o["u"] - 1, o["u"] + o["w"] + 1) for o in out if o["mass"] == mid and o["side"] == side
+                       and o["y"] < y + h and y < o["y"] + o.get("h", 2) + 1)
+        spans, lo = [], 1
+        for a, b in walls:
+            if a - lo >= 1:
+                spans.append((lo, a))
+            lo = max(lo, b)
+        if length - 1 - lo >= 1:
+            spans.append((lo, length - 1))
+        groups = {}
+        for o in ws:
+            c = sum(o["t"]) / 2
+            if spans:
+                sp = min(spans, key=lambda s: max(s[0] - c, c - s[1], 0))
+                groups.setdefault(sp, []).append(o)
+        for (lo, hi), g in groups.items():
+            while len(g) > 1 and 2 * len(g) - 1 > hi - lo:      # no room for a block of wall between each
+                k = min(range(len(g) - 1), key=lambda i: g[i + 1]["t"][0] - g[i]["t"][1])
+                a, b = g[k], g.pop(k + 1)
+                a["t"] = [min(a["t"][0], b["t"][0]), max(a["t"][1], b["t"][1])]
+                a["w"] = max(a["w"], min(hi - lo, round(a["t"][1] - a["t"][0])))
+                joined += 1
+            while sum(o["w"] for o in g) + len(g) - 1 > hi - lo and any(o["w"] > 1 for o in g):
+                max(g, key=lambda o: o["w"])["w"] -= 1
+            at = lo
+            for o in g:                                # left to right, each clear of the one before
+                o["u"] = max(at, round(sum(o["t"]) / 2 - o["w"] / 2))
+                at = o["u"] + o["w"] + 1
+            at = hi
+            for o in reversed(g):                      # and back inside the right end
+                o["u"] = min(o["u"], at - o["w"])
+                at = o["u"] - 1
+            out += [o for o in g if o["u"] >= 0 and o["u"] + o["w"] <= length]
+    for o in out:
+        o.pop("t", None)
+        if o["kind"] == "window" and o["w"] >= 5:      # a wide window's panes
+            o["mullions"] = list(range(2, o["w"] - 1, 3))
+    return out, joined
 
 
 def _tidy(openings: list) -> list:
-    """Drop openings that overlap one already kept on the same wall (frames included), the
+    """Drop openings that overlap one already kept on the same wall (whole frames included), the
     bigger first; a door or garage door before windows."""
+    def gap(a, b):
+        return 2 if a["kind"] == b["kind"] == "window" and True in (a.get("frame"), b.get("frame")) else 1
     order = sorted(openings, key=lambda o: (o["kind"] == "window", -(o["w"] * o.get("h", 2))))
     kept = []
     for o in order:
-        u0, u1 = o["u"] - 1, o["u"] + o["w"]
-        y0, y1 = o["y"] - 1, o["y"] + o.get("h", 2)
-        clash = any(k["mass"] == o["mass"] and k["side"] == o["side"] and u0 <= k["u"] + k["w"] and k["u"] - 1 <= u1
-                    and y0 <= k["y"] + k.get("h", 2) and k["y"] - 1 <= y1
+        clash = any(k["mass"] == o["mass"] and k["side"] == o["side"]
+                    # a block between them (a whole frame round either: room for both)
+                    and o["u"] - gap(o, k) < k["u"] + k["w"] and k["u"] - gap(o, k) < o["u"] + o["w"]
+                    and o["y"] - 1 < k["y"] + k.get("h", 2) and k["y"] - 1 < o["y"] + o.get("h", 2)
                     and not (o["kind"] == k["kind"] == "garage"          # garage doors share a frame column
                              and (o["u"] >= k["u"] + k["w"] + 1 or k["u"] >= o["u"] + o["w"] + 1))
                     for k in kept)

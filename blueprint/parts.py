@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import math
 
-from .build import BACK, LEFT, OUT, RIGHT, Canvas, _empty, _mine, footprint, local, perimeter, _along
+from .build import BACK, LEFT, OUT, RIGHT, Canvas, _empty, _stands_out, footprint, local, perimeter, \
+    wall_block, _along
 from .spec import mass_bounds, wall_length, wall_rows
 
 
@@ -183,7 +184,7 @@ def _wall_cells(cv: Canvas, m: dict):
     jettied mass's on each storey's own walls."""
     x0, x1, z0, z1 = mass_bounds(m)
     mid = m["id"]
-    jettied = int(m.get("jetty", 0)) and m.get("shape", "box") == "box"
+    jettied = _stands_out(m)
     rings = {j: perimeter(footprint(m, j)) for j in range(wall_rows(m))} if jettied else None
     flat = perimeter(footprint(m))
     for j in range(wall_rows(m)):
@@ -203,8 +204,14 @@ def decor(cv: Canvas, m: dict, mats: dict) -> None:
     floors = set(m["floors"])
     first = min((f for f in floors if f > 0), default=rows)
     for dec in m.get("decor", []):
+        if dec == "cornice":                               # a ledge standing out round the top of the walls
+            cells = footprint(m, rows - 1)
+            for (x, z) in {(x + dx, z + dz) for (x, z) in perimeter(cells) for dx in (-1, 0, 1) for dz in (-1, 0, 1)}:
+                if (x, z) not in cells:
+                    cv.put((x, m["y"] + rows - 1, z), "slab_top", mats["trim"], ("out", mid), _free)
+            continue
         for p, c, sides, t, j in list(_wall_cells(cv, m)):
-            plain = c[1] == mats["wall"]
+            plain = c[1] == wall_block(m, mats, j)
             corner = len(sides) >= 2
             length = wall_length(m, sides[0])
             if dec == "half_timber" and plain and j >= first:
@@ -243,7 +250,7 @@ def decor(cv: Canvas, m: dict, mats: dict) -> None:
 
 def portico(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     """Columns standing out from a wall on a raised floor, an entablature, and a triangular
-    pediment (or a flat top)."""
+    pediment (or a flat top). `thick` 2: columns two blocks wide and deep."""
     side, u, w, D = f["side"], f["u"], f["w"], int(f["depth"])
     mid = m["id"]
     owner = ("portico", mid)
@@ -258,9 +265,12 @@ def portico(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
                 cv.put(local(m, side, t, j, o), "full", mats["wall_base"], owner, on_steps)
         if not lift:
             cv.put(local(m, side, t, 0, D + 1), "stairs_" + BACK[side], mats["wall_base"], owner, can)
-    for t in _spread(n, u, u + w - 1):
+    thick = max(1, min(int(f.get("thick", 1)), D))
+    for t in _spread(n, u, u + w - thick):
         for j in range(lift + 1, H):
-            cv.put(local(m, side, t, j, D), "full", mats["column"], owner, can)
+            for dt in range(thick):
+                for do in range(thick):
+                    cv.put(local(m, side, t + dt, j, D - do), "full", mats["column"], owner, can)
     for t in range(u, u + w):
         for o in range(1, D + 1):
             cv.put(local(m, side, t, H, o), "full", mats["trim"], owner, can)
@@ -281,30 +291,33 @@ def portico(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
 
 def porch(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor, wrapping: bool = False) -> None:
     """A deck along a wall with posts, a railing and a lean-to roof; `wrap` carries it round
-    the right-hand corner."""
+    the right-hand corner. Without its `deck` a lean-to roof over the ground, on thick posts at
+    the `posts` it lists (none: a roof held by the wall alone)."""
     side, u, w, D, H = f["side"], f["u"], f["w"], int(f["depth"]), int(f["height"])
     mid = m["id"]
     owner = ("porch", mid)
     can = lambda c: c is None or c[2][0] in ("site", "plant", "porch")   # noqa: E731
-    post = mats["railing"]
-    for t in range(u, u + w):
-        for o in range(1, D + 1):
-            cv.put(local(m, side, t, 0, o), "full", mats["floor"], owner, can)
+    post, shape = mats["railing"], "fence"
+    if f["deck"]:
+        for t in range(u, u + w):
+            for o in range(1, D + 1):
+                cv.put(local(m, side, t, 0, o), "full", mats["floor"], owner, can)
     posts = set(range(u, u + w, 3)) | {u + w - 1}
+    if f["posts"] is not None:
+        posts, post, shape = set(f["posts"]), mats["column"], "full"
     middle = {u + w // 2 - 1, u + w // 2} if not wrapping else set()
     for t in range(u, u + w):
         if t in posts:
-            for j in range(1, H):
-                cv.put(local(m, side, t, j, D), "fence", post, owner, can)
+            for j in range(1 if f["deck"] else 0, H):
+                cv.put(local(m, side, t, j, D), shape, post, owner, can)
         elif f["railing"] and t not in middle:
-            cv.put(local(m, side, t, 1, D), "fence", post, owner, can)
-    for t in middle:
+            cv.put(local(m, side, t, 1, D), "fence", mats["railing"], owner, can)
+    for t in middle if f["deck"] else ():
         cv.put(local(m, side, t, 0, D + 1), "stairs_" + BACK[side], mats["wall_base"], owner, can)
     for t in range(u - 1, u + w + 1):
         for o in range(0, D + 2):
             k = D + 1 - o
-            shape = "slab_bottom" if k % 2 == 0 else "slab_top"
-            cv.put(local(m, side, t, H + k // 2, o), shape, mats["roof"], owner, can)
+            cv.put(local(m, side, t, H + k // 2, o), "slab_bottom" if k % 2 == 0 else "slab_top", mats["roof"], owner, can)
     if f.get("wrap") and not wrapping:              # round the corner, to the right unless wrap_side says left
         to = (LEFT if f.get("wrap_side") == "left" else RIGHT)[side]
         ww = min(wall_length(m, to), w)
@@ -549,7 +562,8 @@ def canopy(cv: Canvas, m, f: dict, mats: dict, pieces, floor) -> None:
 
 
 def sails(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
-    """Windmill sails: a cross of lattice arms in front of a wall near the top."""
+    """Windmill sails: a cross of lattice arms in front of a wall near the top; `broad`: cloth that
+    many blocks wide along one side of each."""
     side = f["side"]
     length = wall_length(m, side)
     tc, jc = length // 2, wall_rows(m) - 2
@@ -561,7 +575,11 @@ def sails(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
             if jc + sj * i < 2:                            # the sweep stops above the ground
                 continue
             cv.put(local(m, side, tc + st * i, jc + sj * i, 1), "fence", mats["railing"], owner, _free)
-            if i >= 2:                                     # the sail cloth beside each arm
+            for back in range(1, int(f.get("broad", 0)) + 1):      # broad sails: cloth on one side, clockwise
+                if i > 2 + back:
+                    t, j = (tc + st * i, jc + sj * (i - back)) if st == sj else (tc + st * (i - back), jc + sj * i)
+                    cv.put(local(m, side, t, j, 1), "full", mats["sign"], owner, _free)
+            if i >= 2 and not f.get("broad"):              # the sail cloth beside each arm
                 cv.put(local(m, side, tc + st * i, jc + sj * (i - 1), 1), "slab_top", mats["wall_base"], owner, _free)
 
 
@@ -639,8 +657,9 @@ def lantern(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
 def clock(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     """A clock face in a wall: a dial `r` blocks round its centre (1: three across), `j` rows up
     (-1: near the top) and `t` along (-1: the middle), with a rim when it is big enough and two
-    hands from the middle."""
+    hands from the middle. It covers a window that is in its place."""
     side, r = f["side"], max(1, int(f["r"]))
+    over = lambda c: c is not None and c[2] in (("wall", m["id"]), ("frame", m["id"]), ("open", m["id"]))  # noqa: E731
     length = wall_length(m, side)
     tc = int(f["t"]) if int(f["t"]) >= 0 else (length - 1) // 2
     jc = int(f["j"]) if int(f["j"]) >= 0 else wall_rows(m) - 3 - r
@@ -657,7 +676,7 @@ def clock(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
             rim = r >= 2 and d > r - 0.5
             hand = (dt == 0 and 0 <= dj <= r - (0 if r == 1 else 1)) or (dj == 0 and 0 <= dt <= max(1, r - 1))
             block = mats["trim"] if rim else mats["hands"] if hand else mats["dial"]
-            cv.put((x, m["y"] + jc + dj, z), "full", block, ("frame", mid), _mine(mid), label="trim")
+            cv.put((x, m["y"] + jc + dj, z), "full", block, ("frame", mid), over, label="trim")
 
 
 def bell_gable(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
@@ -682,6 +701,13 @@ def bell_gable(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
                    mats["wall"], owner)
     for t in range(u0 - 1, u0 + w + 1):                 # the cap
         cv.put(local(m, side, t, top_row + h + 1, 0), "slab_bottom", mats["cap"], ("roof", m["id"]), _empty)
+
+
+def sign(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
+    """A shop's name board: a band `h` rows high standing a block out from the wall."""
+    for t in range(f["u"], f["u"] + f["w"]):
+        for j in range(int(f["y"]), int(f["y"]) + int(f["h"])):
+            cv.put(local(m, f["side"], t, j, 1), "full", mats["sign"], ("out", m["id"]), _free)
 
 
 def _box_roof(kind: str, pitch: float = 1.0, **extra) -> dict:
@@ -775,4 +801,4 @@ FEATURES = {"portico": portico, "porch": porch, "balcony": balcony, "bay": bay, 
             "stack": stack, "canopy": canopy, "sails": sails, "gallery": gallery, "lantern": lantern,
             "dome": dome_feature, "finial": finial, "deck": deck, "veranda": veranda, "steps": steps,
             "clock": clock, "turret": turret, "tank": tank, "fire_escape": fire_escape, "marquee": marquee,
-            "bell_gable": bell_gable}
+            "bell_gable": bell_gable, "sign": sign}

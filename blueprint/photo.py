@@ -7,9 +7,9 @@ From the repository's root:
 Each step runs in its own environment:
 
 1. r2m_vlm: the vision model reads the photo (what kind of building, its style, its parts
-   and roofs) and finds the main building and its windows and doors; the segmentation model
-   finds the building's pixels (`refine prepare`)
-                                -> <stem>.read.json, <stem>.photo.json, _work/<stem>/
+   and roofs), finds the main building and its windows and doors, and outlines what its front
+   is made of; the segmentation model finds the building's pixels (`refine prepare`)
+                                -> <stem>.read.json, <stem>.photo.json, <stem>.drawing.json, _work/<stem>/
 2. r2m_measure: MapAnything measures the building and places each window and door on its
    walls (`measure`)            -> <stem>.measure.json
 3. r2m_vlm: the blueprint is composed and built, compared with the photo and corrected
@@ -18,8 +18,8 @@ Each step runs in its own environment:
    preview renders from four sides (view_*.png).
 
 --rounds 0 keeps the first build (no corrections); --no-measure skips MapAnything (typical
-sizes for the kind of building); --model picks the vision model (`describe.load_model`):
-qwen3.8-27b (through llama.cpp, recommended) or the default Qwen/Qwen3.5-9B.
+sizes for the kind of building); --no-site leaves out the ground, drive and planting; --model
+picks the vision model (`describe.load_model`): qwen3.8-27b (through llama.cpp, recommended) or the default Qwen/Qwen3.5-9B.
 """
 from __future__ import annotations
 
@@ -39,8 +39,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("photo", type=Path)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--rounds", type=int, default=4, help="correction rounds (0: none)")
+    ap.add_argument("--rounds", type=int, default=8, help="correction rounds (0: none)")
     ap.add_argument("--no-measure", action="store_true", help="skip MapAnything (typical sizes for the kind)")
+    ap.add_argument("--no-site", action="store_true", help="the building alone, without the ground round it")
     ap.add_argument("--model", default=None, help="the vision model (describe.load_model)")
     args = ap.parse_args(argv)
     out = args.out.resolve()
@@ -52,7 +53,7 @@ def main(argv=None) -> int:
     if not args.no_measure:
         steps.append([str(MEASURE), "-m", "blueprint.measure", str(photo), "--out", str(out)])
     steps.append([str(VLM), "-m", "blueprint.refine", "run", str(photo), "--out", str(out), "--rounds", str(args.rounds),
-                  "--redo", *model])
+                  "--redo", *(["--no-site"] if args.no_site else []), *model])
     for cmd in steps:
         print(">", " ".join(cmd[1:]), flush=True)
         if subprocess.run(cmd, cwd=str(ROOT)).returncode != 0:
@@ -68,9 +69,8 @@ def main(argv=None) -> int:
     write_schem(b["shape"], b["material"], out / "build.schem")
     print(json.dumps({"schem": str(out / "build.schem"), "style": rec["final"]["state"]["style"],
                       "kind": rec["final"]["state"]["kind"], "measured": rec["measured"], "kept": rec["kept"],
-                      "score": [rec["first"]["combined"], rec["final"]["combined"]],
-                      "blocks_per_m": bp["meta"]["blocks_per_m"], "gaps": [g["gap"] for g in rec["gaps"]],
-                      "conflicts": rec.get("conflicts", {}).get("final", [])},
+                      "score": [rec["first"]["measured"].get("total"), rec["final"]["measured"].get("total")],
+                      "blocks_per_m": bp["meta"]["blocks_per_m"], "conflicts": rec.get("conflicts", {}).get("final", [])},
                      indent=1), flush=True)
     previews = render_views(b["shape"], b["material"], out)
     print("previews:", ", ".join(p.name for p in previews), flush=True)

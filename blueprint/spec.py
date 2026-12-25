@@ -17,17 +17,24 @@ front is the south side. Units are blocks. A blueprint is plain JSON:
 A mass is a box of walls: footprint `x`, `z` (its north-west corner), `w` (along x) by `d`
 (along z), base row `y` (its ground floor), walls `storeys` x `storey_h` rows high (or
 `walls` rows), floor plates at `floors` (row offsets; default every storey). `plinth` rows
-at the bottom are the base material (a number, or one per side). An `open` mass has posts
-instead of walls, every `bay` blocks, and with `rail` a railing between them on every floor.
-Its roof starts on the row above the walls: `ROOF_TYPES`, with `clip` (a gable's ends hipped
-over its top rows), `deck` (a hip cut flat below its peak), `rail` (a railing round a flat
-roof or a cut top) and `profile` (a dome's: round, onion, pointed).
+at the bottom are the base material (a number, or one per side); `lower_wall` {"rows",
+"block"} makes the wall below a row another block (a brick ground floor under siding). An
+`open` mass has posts instead of walls, every `bay` blocks, and with `rail` a railing between
+them on every floor. `shape` rounds it off (`SHAPES`; a `bowed` one's front curves out, its
+corners `bow` blocks behind its middle), `taper` leans its walls in by that many blocks, and
+`jetty` steps its upper storeys out, and `recess` sets part of its ground floor's front back
+under the storey above, on posts. Its roof starts on the row above the walls: `ROOF_TYPES`,
+with `clip` (a gable's ends hipped over its top rows), `deck` (a hip cut flat below its peak),
+`rail` (a railing round a flat roof or a cut top) and `profile` (a dome's: round, onion, pointed).
 
 An opening sits on one wall of a mass: `u` counts blocks from the wall's left end as seen
 from outside, `y` rows above the mass's base row, `w` x `h` the clear opening (a door is
-always 2 high). Kinds: window, door, garage (recessed one block), arch, round (a rose window:
-it may rise into the gable over the walls), panel (a patch of another material, e.g. brick
-round an entrance). Features (`FEATURE_KINDS`, defaults in `FEATURE_DEFAULTS`): the wall ones
+2 high; with a bigger `h` its own colour goes on above it, glass at the top). An opening's
+`frame` goes all round it, or "top": a lintel only. A window's `shutters` stand on both sides,
+or on its "left" or "right"; under a pitched roof it (or a panel) may rise into the gable. A
+garage door's `lights` are a row of panes near its top. Kinds: window, door, garage (recessed
+one block), arch, round (a rose window), panel (a patch of another material, e.g. brick round
+an entrance). Features (`FEATURE_KINDS`, defaults in `FEATURE_DEFAULTS`): the wall ones
 (`WALL_FEATURES`) take a `side`, `u` and `w`; a clock a `side`; a turret a `corner`.
 
 Block names drop the "minecraft:" prefix; every role must be a block the vocabulary
@@ -48,17 +55,19 @@ ROOF_TYPES = ("gable", "hip", "shed", "flat", "pyramid", "cross_gable", "mansard
               "spire", "cone", "dome", "pagoda", "barrel", "butterfly")
 DOME_PROFILES = ("round", "onion", "pointed")
 PITCHES = (0.25, 0.5, 0.75, 1.0, 2.0, 3.0)  # rise per block of run: 14, 27, 37, 45, 63, 72 degrees
-SHAPES = ("box", "round", "octagon")
-DECOR = ("half_timber", "quoins", "bands", "pilasters", "buttresses", "curtain", "vigas")
+SHAPES = ("box", "round", "octagon", "bowed")         # bowed: a box whose front curves out
+DECOR = ("half_timber", "quoins", "bands", "pilasters", "buttresses", "curtain", "vigas", "cornice")
 WINDOW_STYLES = ("rect", "arched", "lancet")
 OPENING_KINDS = ("window", "door", "garage", "panel", "arch", "round")
 FEATURE_KINDS = ("chimney", "skylight", "portico", "porch", "balcony", "dormer", "bay", "dome", "stack", "canopy",
                  "awning", "sails", "gallery", "lantern", "finial", "deck", "veranda", "steps", "clock", "turret",
-                 "tank", "fire_escape", "marquee", "bell_gable")
+                 "tank", "fire_escape", "marquee", "bell_gable", "sign")
 TURRET_CORNERS = ("front_left", "front_right", "back_left", "back_right")
-GABLE_ENDS = ("plain", "stepped")                  # stepped: crow-stepped gable walls rising above the roof
+# stepped: crow-stepped gable walls rising above the roof; curved: a bell-shaped edge
+GABLE_ENDS = ("plain", "stepped", "curved")
 # features attached to one wall of a mass: (mass, side, u along it, w wide)
-WALL_FEATURES = ("portico", "porch", "balcony", "bay", "awning", "deck", "veranda", "steps", "fire_escape", "marquee")
+WALL_FEATURES = ("portico", "porch", "balcony", "bay", "awning", "deck", "veranda", "steps", "fire_escape", "marquee",
+                 "sign")
 
 # role -> (default block, shapes the builder may draw it in)
 ROLES = {
@@ -85,6 +94,7 @@ ROLES = {
     "hands": ("black_concrete", ("full",)),              # a clock's hands
     "metal": ("polished_blackstone", ("full", "slab_bottom", "slab_top")),     # fire escapes, a tank's legs
     "bars": ("iron_block", ("pane",)),                   # iron railings (iron bars)
+    "sign": ("smooth_quartz", ("full",)),                # the band a shop's name is on
     "lights": ("sea_lantern", ("full",)),                # a marquee's bulbs
 }
 FALLBACK = {"roof_edge": "roof", "frame": "trim", "sill": "trim", "shutter": "trim"}
@@ -94,7 +104,12 @@ MASS_DEFAULTS = {"y": 0, "storeys": 1, "storey_h": 5, "plinth": 0, "corner_trim"
                  "open": False,            # posts (columns) instead of walls: a pavilion, a market hall, a car park
                  "bay": 3,                 # an open mass's posts: every this many blocks along each wall
                  "rail": False,            # an open mass's railing between its posts, on every floor
+                 "lower_wall": None,       # {"rows", "block"}: the wall below that row in another block
+                 "taper": 0,               # the walls stand this many blocks further in at their top than at their foot
+                 "bow": 0,                 # a bowed mass's corners stand this many blocks behind its middle
                  "jetty": 0,               # each storey over the first stands out this many blocks further
+                 "recess": None,           # {"u", "w", "d", "h", "posts"}: the front wall's lowest `h` rows set back
+                                           # `d` blocks from `u` for `w`, posts at the front at those `u`s
                  "jetty_sides": ["south"]}  # the walls that stand out (a jettied timber-framed house's street side)
 ROOF_DEFAULTS = {"type": "gable", "pitch": 1.0, "overhang": 1, "parapet": 1, "high": "north",
                  "battlements": False, "squash": 1.0,
@@ -109,14 +124,15 @@ ROOF_DEFAULTS = {"type": "gable", "pitch": 1.0, "overhang": 1, "parapet": 1, "hi
 OPENING_DEFAULTS = {
     "window": {"w": 2, "h": 3, "mullions": [], "frame": True, "sill": True, "shutters": False, "style": "rect"},
     "arch": {"w": 3, "h": 4, "frame": True},
-    "door": {"w": 1, "frame": True},
-    "garage": {"w": 5, "h": 4, "frame": True},
+    "door": {"w": 1, "h": 2, "frame": True},
+    "garage": {"w": 5, "h": 4, "frame": True, "lights": False},
     "panel": {"material": None},
     "round": {"w": 3, "h": 3, "frame": True},
 }
 FEATURE_DEFAULTS = {"chimney": {"w": 2, "d": 2, "cap": True}, "skylight": {"w": 3, "h": 3, "frame": True},
-                    "portico": {"depth": 3, "columns": 0, "pediment": True, "height": 0, "lift": 0},
-                    "porch": {"depth": 3, "height": 4, "railing": True, "wrap": False, "wrap_side": "right"},
+                    "portico": {"depth": 3, "columns": 0, "pediment": True, "height": 0, "lift": 0, "thick": 1},
+                    "porch": {"depth": 3, "height": 4, "railing": True, "wrap": False, "wrap_side": "right",
+                              "deck": True, "posts": None},
                     "balcony": {"depth": 1, "y": 0},
                     "dormer": {"w": 3, "h": 2},
                     "bay": {"depth": 1, "y": 1, "h": 3},
@@ -136,6 +152,7 @@ FEATURE_DEFAULTS = {"chimney": {"w": 2, "d": 2, "cap": True}, "skylight": {"w": 
                     "tank": {"r": 3, "h": 4, "legs": 6, "y": -1},
                     "fire_escape": {"depth": 2},
                     "marquee": {"y": 3, "depth": 3, "h": 2},
+                    "sign": {"y": 4, "h": 2},
                     "bell_gable": {"w": 7, "h": 6, "bells": 2}}
 
 
@@ -212,10 +229,19 @@ def load(src) -> dict:
             errors.append(f"{where}: walls need w and d of at least 3")
         if m["shape"] not in SHAPES:
             errors.append(f"{where}.shape: one of {SHAPES}, got {m['shape']!r}")
+        low = m["lower_wall"]
+        if low is not None and not (isinstance(low, dict) and isinstance(low.get("rows"), int)
+                                    and material_index(str(low.get("block"))) is not None):
+            errors.append(f"{where}.lower_wall: rows and a known block, got {low!r}")
         m["decor"] = list(m.get("decor") or [])
         for dec in m["decor"]:
             if dec not in DECOR:
                 errors.append(f"{where}.decor: one of {DECOR}, got {dec!r}")
+        rec = m["recess"]
+        if rec is not None and not (isinstance(rec, dict) and all(isinstance(rec.get(k), int) for k in ("u", "w", "d", "h"))
+                                    and rec["u"] >= 0 and 1 <= rec["w"] <= m["w"] - rec["u"] and 1 <= rec["d"] <= m["d"] - 3
+                                    and 2 <= rec["h"] < wall_rows(m) and m["shape"] == "box"):
+            errors.append(f"{where}.recess: u, w, d and h inside a box mass's front wall, got {rec!r}")
         rows = wall_rows(m)
         if rows < 2:
             errors.append(f"{where}: walls need at least 2 rows")
@@ -245,6 +271,10 @@ def load(src) -> dict:
             errors.append(f"{where}.roof.skirt: 0 or more rows, got {roof['skirt']!r}")
         if int(m.get("jetty", 0)) < 0 or any(s not in SIDES for s in m.get("jetty_sides", [])):
             errors.append(f"{where}: jetty is 0 or more blocks, jetty_sides some of {SIDES}")
+        if not 0 <= 2 * int(m["taper"]) <= min(m["w"], m["d"]) - 3:
+            errors.append(f"{where}.taper: at least 3 blocks must be left at the top, got {m['taper']!r}")
+        if not 0 <= int(m["bow"]) <= m["d"] - 3:
+            errors.append(f"{where}.bow: 0 to {m['d'] - 3} blocks, got {m['bow']!r}")
         if roof["profile"] not in DOME_PROFILES:
             errors.append(f"{where}.roof.profile: one of {DOME_PROFILES}, got {roof['profile']!r}")
         if int(roof["clip"]) < 0 or int(roof["deck"]) < 0 or int(roof["gablet"]) < 0:
@@ -259,7 +289,7 @@ def load(src) -> dict:
         for k, v in OPENING_DEFAULTS[kind].items():
             o.setdefault(k, copy.deepcopy(v))
         if kind == "door":
-            o["h"] = 2
+            o["h"] = max(2, int(o["h"]))
         m = by_id.get(o.get("mass"))
         if m is None:
             errors.append(f"{where}.mass: no mass {o.get('mass')!r}")
@@ -274,12 +304,15 @@ def load(src) -> dict:
             continue
         if o["u"] < 0 or o["u"] + o["w"] > wall_length(m, o["side"]) or o["w"] < 1:
             errors.append(f"{where}: u {o['u']} + w {o['w']} is off the {wall_length(m, o['side'])}-block wall")
-        # a round window may rise into the gable over the walls (a rose window): it only replaces wall
-        if o["y"] < 0 or (kind != "round" and o["y"] + o["h"] > wall_rows(m)) or o["h"] < 1:
+        # a window may rise into the gable over the walls (an attic's, a rose window): it only replaces wall
+        in_gable = kind == "round" or kind in ("window", "panel") and (m.get("roof") or {}).get("type", "flat") != "flat"
+        if o["y"] < 0 or (not in_gable and o["y"] + o["h"] > wall_rows(m)) or o["h"] < 1:
             errors.append(f"{where}: y {o['y']} + h {o['h']} is off the {wall_rows(m)}-row wall")
         if kind == "window":
             if o["style"] not in WINDOW_STYLES:
                 errors.append(f"{where}.style: one of {WINDOW_STYLES}, got {o['style']!r}")
+            if o["frame"] not in (True, False, "top"):
+                errors.append(f"{where}.frame: true, false or 'top', got {o['frame']!r}")
             o["mullions"] = [int(t) for t in o["mullions"]]
             if any(not 0 <= t < o["w"] for t in o["mullions"]):
                 errors.append(f"{where}.mullions: offsets inside the opening (0 to {o['w'] - 1})")

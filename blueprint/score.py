@@ -38,9 +38,9 @@ N = 96                   # the square the outlines are fitted into
 # weight a split-level house built level (taller, so closer in aspect) tied with the right one
 WEIGHTS = {"outline": 2.0, "proportions": 0.5, "roof_line": 0.5, "sections": 1.0, "windows": 1.0, "doors": 0.5,
            "garages": 1.0, "colour": 0.5, "plan": 0.5}
-# the renderer darkens the walls it draws (side faces x 0.635 on average, render.SHADE_SIDE_BASE):
+# the renderer darkens the walls it draws, as the game does (`render.SHADE`: 0.8 and 0.6):
 # undone before a build's colours are compared with a photo's
-RENDER_GAIN = 1 / 0.65
+RENDER_GAIN = 1 / 0.75
 MATCH = 0.15             # farther apart than this (fraction of the frame), two openings do not match
 OPENING_KINDS = ("window", "door", "garage")
 
@@ -149,18 +149,22 @@ def photo_openings(openings: list, seg: dict) -> dict:
     return out
 
 
+def boxes_mask(openings: list, shape) -> np.ndarray | None:
+    """The pixels inside the vision model's boxes (0-1000 coordinates)."""
+    from .segment import box_pixels
+    if not openings:
+        return None
+    out = np.zeros(shape, bool)
+    for o in openings:
+        x0, y0, x1, y1 = box_pixels(o["box"], shape[1], shape[0])
+        out[y0:y1, x0:x1] = True
+    return out
+
+
 def photo_facts(rgb: np.ndarray, seg: dict, openings: list | None = None) -> dict:
     """The photo's measures: `seg` from `segment.main_building`, `openings` the vision
     model's window / door boxes (0-1000 coordinates) or None (not measured)."""
-    from .segment import box_pixels
-    skip = None
-    if openings:
-        h, w = seg["mask"].shape
-        skip = np.zeros((h, w), bool)
-        for o in openings:
-            x0, y0, x1, y1 = box_pixels(o["box"], w, h)
-            skip[y0:y1, x0:x1] = True
-    out = facts(rgb, seg["mask"], seg["frame"], seg["occluders"], skip)
+    out = facts(rgb, seg["mask"], seg["frame"], seg["occluders"], boxes_mask(openings, seg["mask"].shape))
     out["openings"] = photo_openings(openings, seg) if openings else None
     return out
 
@@ -168,7 +172,7 @@ def photo_facts(rgb: np.ndarray, seg: dict, openings: list | None = None) -> dic
 def build_facts(rgba: np.ndarray, labels_view: np.ndarray | None = None, parts_view: np.ndarray | None = None,
                 n_parts: int = 0) -> dict | None:
     """A build's measures from its render (RGBA, transparent background), its label view
-    (`render.render_codes` of `build`'s "labels": what each pixel shows) and its part view
+    (`camera.picture`'s "labels": what each pixel shows) and its part view
     (which part of the build each pixel belongs to: 1 = the first part, ...)."""
     from .build import LABELS
     mask = rgba[..., 3] > 0
