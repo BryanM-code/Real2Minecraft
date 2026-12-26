@@ -142,8 +142,6 @@ class Server:
 
     def __init__(self, name: str, port: int = 8090, ctx: int = 16384):
         import atexit
-        import subprocess
-        import urllib.request
         from huggingface_hub import hf_hub_download
         repo, weights, mmproj = SERVER_MODELS[name]
         if not LLAMA_SERVER.exists():
@@ -153,13 +151,18 @@ class Server:
         self.name = name
         # --image-min-tokens 1024: llama.cpp warns Qwen-VL models need it for boxes (a 1024 x 575
         # photo is about 580 image tokens otherwise)
-        cmd = [str(LLAMA_SERVER), "-m", hf_hub_download(repo, weights), "--mmproj", hf_hub_download(repo, mmproj),
+        self.cmd = [str(LLAMA_SERVER), "-m", hf_hub_download(repo, weights), "--mmproj", hf_hub_download(repo, mmproj),
                "-ngl", "99", "-c", str(ctx), "--port", str(port), "-fa", "on", "--jinja", "-np", "1",
                "--image-min-tokens", "1024"]
         (ROOT / "outputs").mkdir(exist_ok=True)
         self.log = open(ROOT / "outputs" / f"llama_server_{port}.log", "w", encoding="utf-8")
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
+        self.start()
         atexit.register(self.close)
+
+    def start(self) -> None:
+        import subprocess
+        import urllib.request
+        self.proc = subprocess.Popen(self.cmd, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(600):                           # loading takes a minute or two
             try:
                 with urllib.request.urlopen(self.url + "/health", timeout=2) as r:
@@ -175,6 +178,7 @@ class Server:
     def chat(self, images: list, prompt: str, history: list | None, max_tokens: int, think: bool) -> str:
         import base64
         import io
+        import urllib.error
         import urllib.request
         content = []
         for im in images:
@@ -188,8 +192,19 @@ class Server:
                 "chat_template_kwargs": {"enable_thinking": think}}
         req = urllib.request.Request(self.url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=1800) as r:
-            answer = json.loads(r.read())["choices"][0]["message"]["content"] or ""
+        for left in (2, 1, 0):
+            try:
+                with urllib.request.urlopen(req, timeout=1800) as r:
+                    answer = json.loads(r.read())["choices"][0]["message"]["content"] or ""
+                break
+            except urllib.error.HTTPError:             # it answered: the question is at fault
+                raise
+            except OSError:                            # it stopped, as it does now and then: again, and the question again
+                if not left:
+                    raise
+                print(f"the vision server stopped answering (see {self.log.name}): starting it again", flush=True)
+                self.close()
+                self.start()
         return re.sub(r"(?s)^.*</think>", "", answer).strip()
 
     def close(self):

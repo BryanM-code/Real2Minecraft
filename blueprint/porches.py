@@ -59,7 +59,8 @@ def _paint(bp: dict, items: list, trim: str | None) -> None:
     word = max(set(words), key=words.count)
     mats = bp["materials"]
     full = [b for b in TRIMS if shape_ok("stairs_top_north", b)]
-    mats["column"] = match(["smooth_quartz", *full], word, None, mats.get("column"))
+    if not any(m.get("open") for m in bp["masses"]):      # (an open frame is made of the same block)
+        mats["column"] = match(["smooth_quartz", *full], word, None, mats.get("column"))
     mats["railing"] = match([b for b in ("dark_oak_planks", "spruce_planks", "pale_oak_planks", "birch_planks", "oak_planks",
                                          "mangrove_planks", "warped_planks") if shape_ok("fence", b)], word, None, mats.get("railing"))
 

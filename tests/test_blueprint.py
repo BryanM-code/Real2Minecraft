@@ -1099,6 +1099,68 @@ class Example(unittest.TestCase):
             shutil.rmtree(d)
 
 
+class Arbiter(unittest.TestCase):
+    """Where two readings of a photo disagree (`arbiter`)."""
+
+    @staticmethod
+    def block(x0, x1, roof, kind="wing"):
+        return {"block": kind, "roof": roof, "storeys": 2, "wall": [x0, 0.4, x1, 0.9], "top": [x0, 0.2, x1, 0.4], "span": [x0, x1]}
+
+    @staticmethod
+    def read(*fronts, **features):
+        return {"form": {"parts": [{"part": "main" if k == 0 else "wing", "roof": "gable", "ridge": "parallel", "eave_m": 5, "width_m": 8,
+                                    "roof_seen": {"front_top": f}} for k, f in enumerate(fronts)]}, "looks": {"features": features}}
+
+    def test_verdict(self):
+        from blueprint.arbiter import verdict
+        self.assertEqual(verdict(["x", "x", "z", "x"]), "x")
+        self.assertIsNone(verdict(["x", "z", "z", "x"]))
+        self.assertIsNone(verdict(["porch", "roof"]))
+        self.assertIsNone(verdict([None, None, None, "x"]))
+
+    def test_side_wall_is_no_section(self):
+        from blueprint.arbiter import apply, suspect
+        blocks = [self.block(0.1, 0.4, "slope to the camera", "main"), self.block(0.4, 0.7, "slope to the camera"),
+                  self.block(0.7, 0.8, "gable end to the camera", "garage")]
+        self.assertEqual(suspect(blocks, "right"), 2)
+        self.assertIsNone(suspect(blocks, "left"))                          # as wide as its neighbour: a section
+        self.assertIsNone(suspect(blocks, "none"))
+        read = self.read("eave", "triangle")
+        now = apply({"side": {"block": 2, "is": "side"}, "ways": [{"block": 1, "part": 1, "is": "x"}], "porches": []}, read, blocks, [], [])
+        self.assertEqual(len(now["blocks"]), 2)
+        self.assertEqual(now["read"]["form"]["parts"][1]["roof_seen"]["front_top"], "eave")
+        self.assertEqual(read["form"]["parts"][1]["roof_seen"]["front_top"], "triangle")      # the reading itself is kept
+        # read as a part too: gone from both
+        now = apply({"side": {"block": 1, "is": "side"}}, self.read("eave", "triangle"), blocks[:2], [], [])
+        self.assertEqual((len(now["blocks"]), len(now["read"]["form"]["parts"])), (1, 1))
+        read = dict(self.read("eave", "triangle"), roofs=[1, 2])
+        read["looks"]["parts"] = ["a", "b"]
+        now = apply({"side": {"block": 1, "is": "side"}}, read, blocks[:2], [], [])
+        self.assertEqual((now["read"]["roofs"], now["read"]["looks"]["parts"]), ([1], ["a"]))
+
+    def test_porches(self):
+        from blueprint.arbiter import apply, disputed_porches
+        none = dict(porch=False, veranda=False, portico=False)
+        roof = {"kind": "porch_roof", "box": [0.2, 0.5, 0.6, 0.55]}
+        asked = disputed_porches({}, self.read("eave", **none), [], [roof])
+        self.assertEqual(asked[0]["box"], [0.2, 0.5, 0.6, 1.0])                # with the open space under it
+        for says, boxes, items in ((True, 1, 1), (False, 0, 0), (None, None, 1)):
+            now = apply({"porches": [dict(asked[0], **{"is": says})]}, self.read("eave", **none), [], [], [roof])
+            self.assertEqual(now["porch_boxes"] if boxes is None else len(now["porch_boxes"]), boxes)
+            self.assertEqual(len(now["items"]), items)
+        porch = {"what": "porch", "box": [0.2, 0.5, 0.6, 0.95]}
+        self.assertEqual(disputed_porches({}, self.read("eave", porch=True), [porch], [roof]), [])      # two agree
+        asked = disputed_porches({}, self.read("eave", **none), [porch], [])
+        now = apply({"porches": [dict(asked[0], **{"is": False})]}, self.read("eave", **none), [], [porch], [])
+        self.assertEqual((now["porches"], now["porch_boxes"]), ([], []))
+
+    def test_nothing_settled_changes_nothing(self):
+        from blueprint.arbiter import apply
+        read, blocks = self.read("eave"), [self.block(0.1, 0.9, "gable end to the camera", "main")]
+        now = apply(None, read, blocks, [], [])
+        self.assertEqual((now["read"], now["blocks"]), (read, blocks))
+
+
 if __name__ == "__main__":
     unittest.main()
 

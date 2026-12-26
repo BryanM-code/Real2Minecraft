@@ -82,12 +82,17 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
 
 1. **Read** (`describe.py`, `vision.py`): a local vision model (Qwen) names the kind of
    building, its style and its parts (each part's size, storeys and roof), one question at a
-   time; says which features the building has; and boxes the building, its windows and doors.
+   time; says what each part looks like (its wall, ground floor, roof, trim and windows) and
+   which features the building has; and boxes the building, its windows and doors.
    Then it traces the front (`drawing.py`): walls of one material, gables, porch roofs, posts,
    shutters, chimneys, and the drive, path, hedges and fences on the ground. Code drops outlines
    that cannot be true, looks for spots whose colour is off, and asks about those close up.
    Last it outlines the building's blocks with their roofs (`massing.py`), and each porch and
    balcony with what holds it up (`porches.py`).
+   These answers sometimes contradict each other. Where they do, the model is asked again about
+   that very spot, in a red box (`arbiter.py`): which way a roof runs, whether an outlined
+   section is one or only a side wall, whether a porch is really there. Each is asked at least
+   twice with the choices reversed, and only a clear answer is acted on.
 2. **Find the building** (`segment.py`): a segmentation model (EoMT) picks out the building's
    pixels, leaving out trees, cars and sky.
 3. **Measure** (`measure.py`): MapAnything turns the photo into 3D points in metres, giving
@@ -130,8 +135,9 @@ r2m_measure\Scripts\python -m blueprint blueprint\examples\cottage.json --out ou
 On 50 photos of all kinds of buildings, labelled by hand, the vision model reads the roofs of
 138 of 157 parts right, and the parts themselves (how many, which is tallest, where they stand)
 161 times in 185. Its main wall material is right on 89 of 92 photos. All 134 test photos give a
-build. Their average build-to-photo score is 0.56 (1 would be a perfect match). The score
-counts porches and shutters only where they were outlined, so compare the pictures too. Windows, proportions and outlines
+build. Their average build-to-photo score is 0.56 (1 would be a perfect match). What
+the model's answers leave unsettled is not scored, and what they all get wrong scores as right, so
+compare the pictures too. Windows, proportions and outlines
 come closest; ornament and unusual shapes are the weakest.
 
 ## Limitations

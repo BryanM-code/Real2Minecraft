@@ -136,6 +136,22 @@ def _under(parts: list) -> list:
     return out
 
 
+def source_of(blocks: list, parts: list) -> list:
+    """For each outlined block, the number of the form's part that stands there."""
+    if len(blocks) == len(parts):
+        return list(range(len(parts)))
+    left, right = min(b["span"][0] for b in blocks), max(b["span"][1] for b in blocks)
+    spans = [((b["span"][0] - left) / (right - left), (b["span"][1] - left) / (right - left)) for b in blocks]
+    stood = _under(parts)
+    lap = lambda a, b: max(0.0, min(a[1], b[1]) - max(a[0], b[0])) / max(1e-6, min(a[1] - a[0], b[1] - b[0]))  # noqa: E731
+    source = []
+    for b, s in zip(blocks, spans):
+        tower = b["block"] == "tower"
+        source.append(max(range(len(parts)), key=lambda k: (lap(s, stood[k]) + 0.6 * (
+            (str(parts[k].get("part")) == "tower") == tower), -abs(sum(s) - sum(stood[k])))))
+    return source
+
+
 def outlined(form: dict, blocks: list, aspect: float) -> dict | None:
     """A form with its parts as outlined, or None when the outlines say nothing it can use. `aspect`: the
     photo's width over its height. Each part keeps "from", the number of the reading's part it is."""
@@ -148,16 +164,7 @@ def outlined(form: dict, blocks: list, aspect: float) -> dict | None:
         return None                                    # a tower the reading saw was not outlined
     left, right = min(b["span"][0] for b in blocks), max(b["span"][1] for b in blocks)
     spans = [((b["span"][0] - left) / (right - left), (b["span"][1] - left) / (right - left)) for b in blocks]
-    stood = _under(parts)
-    if len(blocks) == len(parts):
-        source = list(range(len(parts)))
-    else:
-        lap = lambda a, b: max(0.0, min(a[1], b[1]) - max(a[0], b[0])) / max(1e-6, min(a[1] - a[0], b[1] - b[0]))  # noqa: E731
-        source = []
-        for b, s in zip(blocks, spans):
-            tower = b["block"] == "tower"
-            source.append(max(range(len(parts)), key=lambda k: (lap(s, stood[k]) + 0.6 * (
-                (str(parts[k].get("part")) == "tower") == tower), -abs(sum(s) - sum(stood[k])))))
+    source = source_of(blocks, parts)
     # metres a photo's height is, from the widths the reading gives
     read_w = sum(float(p.get("width_m") or 0) for p in parts)
     if read_w <= 0 or any(not p.get("eave_m") for p in parts):

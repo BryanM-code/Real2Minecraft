@@ -24,8 +24,9 @@ Steps, from the repository's root (`measure` runs in between, in r2m_measure):
 
     r2m_vlm\\Scripts\\python -m blueprint.refine prepare PHOTOS --out DIR [--model qwen3.8-27b]   read, find the building
     r2m_vlm\\Scripts\\python -m blueprint.refine roofs PHOTOS --out DIR                          ask the roof questions again
-    r2m_vlm\\Scripts\\python -m blueprint.refine looks PHOTOS --out DIR                          ask which features it has again
+    r2m_vlm\\Scripts\\python -m blueprint.refine looks PHOTOS --out DIR                          ask what the parts look like again
     r2m_vlm\\Scripts\\python -m blueprint.refine draw PHOTOS --out DIR                           outline the front again
+    r2m_vlm\\Scripts\\python -m blueprint.refine settle PHOTOS --out DIR                        settle where the readings disagree again
     r2m_vlm\\Scripts\\python -m blueprint.refine run PHOTOS --out DIR [--rounds 8] [--model qwen3.8-27b]
     r2m_vlm\\Scripts\\python -m blueprint.refine judge PHOTOS --out DIR                          first build against final
     r2m_vlm\\Scripts\\python -m blueprint.refine summary --out DIR
@@ -155,7 +156,35 @@ def prepare(path: Path, out: Path, vlm, seg, roof_view: str = ROOF_VIEW) -> dict
         add_drawing(stem, out, vlm)
     if facts["ok"] and not (out / f"{stem}.outlines.json").is_file():
         add_outlines(stem, out, vlm)
+    if facts["ok"] and not (out / f"{stem}.settled.json").is_file():
+        add_settled(stem, out, vlm)
     return facts
+
+
+def outlines_of(stem: str, out: Path, read: dict, facts: dict, size) -> tuple:
+    """(blocks, porches, front items) as outlined on a prepared photo, cleaned up (`massing.settle`, `porches.settle`, `front.framed`)."""
+    from PIL import Image
+
+    from . import massing, porches
+    from .front import framed
+    outlines, drawing = _json(out / f"{stem}.outlines.json") or {}, _json(out / f"{stem}.drawing.json") or {}
+    mask = np.array(Image.open(out / "_work" / stem / "mask.png")) > 127
+    return (massing.settle(outlines.get("blocks"), mask), porches.settle(outlines.get("porches"), facts["frame"], size),
+            framed(drawing, facts["frame"], size))
+
+
+def add_settled(stem: str, out: Path, vlm) -> dict:
+    """What the photo shows where its readings disagree (`arbiter.settle`), saved as <stem>.settled.json."""
+    from PIL import Image
+
+    from . import arbiter
+    t = time.time()
+    photo = Image.open(out / "_work" / stem / "photo.png").convert("RGB")
+    read, facts = _json(out / f"{stem}.read.json") or {}, _json(out / f"{stem}.photo.json") or {}
+    got = arbiter.settle(vlm, photo, facts, read, *outlines_of(stem, out, read, facts, photo.size))
+    got["seconds"] = round(time.time() - t, 1)
+    (out / f"{stem}.settled.json").write_text(json.dumps(got, indent=1), encoding="utf-8")
+    return got
 
 
 def add_outlines(stem: str, out: Path, vlm) -> dict:
@@ -207,10 +236,15 @@ def look_names() -> dict:
 
 
 def add_looks(read: dict, vlm, image, path: Path) -> dict:
-    """The features the photo shows (`vision.checklist`), written into a reading as "looks" and saved."""
+    """What each part looks like (`vision.part_look`) and the features the photo shows
+    (`vision.checklist`), written into a reading as "looks" and saved."""
     from . import vision
     t = time.time()
-    read["looks"] = {"features": vision.checklist(vlm, image, look_names())}
+    parts = [p for p in ((read.get("form") or {}).get("parts") or []) if isinstance(p, dict)]
+    n = len(parts)
+    read["looks"] = {"parts": [vision.part_look(vlm, image, vision.part_words(n, k, str(p.get("part") or "wing").lower()))
+                               for k, p in enumerate(parts)],
+                     "features": vision.checklist(vlm, image, look_names())}
     read["seconds_looks"] = round(time.time() - t, 1)
     path.write_text(json.dumps(read, indent=1, ensure_ascii=False), encoding="utf-8")
     return read
@@ -384,12 +418,16 @@ def context(stem: str, out: Path) -> tuple:
     them), its measurement, and the photo's camera (`camera`) to draw builds with."""
     from PIL import Image
 
-    from . import camera, score, segment
+    from . import arbiter, camera, score, segment
     read = _json(out / f"{stem}.read.json")
     facts = _json(out / f"{stem}.photo.json") or {}
     work = out / "_work" / stem
     photo = Image.open(work / "photo.png").convert("RGB")
     measure = trusted_measure(out, stem, facts)
+    now = None                                         # its outlines and its reading, their disagreements settled
+    if facts.get("ok") and read:
+        now = arbiter.apply(_json(out / f"{stem}.settled.json"), read, *outlines_of(stem, out, read, facts, photo.size))
+        read = now["read"]
     pf = None
     if facts.get("ok"):
         seg = {"mask": np.array(Image.open(work / "mask.png")) > 127,
@@ -430,27 +468,26 @@ def context(stem: str, out: Path) -> tuple:
                     for k, p in enumerate(p for p in form.get("parts") or [] if isinstance(p, dict))}
     drawing = _json(out / f"{stem}.drawing.json")
     if drawing and facts.get("ok") and drawing.get("items"):
-        from .front import framed
         features = ((read or {}).get("looks") or {}).get("features") or {}
-        ctx["items"] = [i for i in framed(drawing, facts["frame"], photo.size)
+        ctx["items"] = [i for i in now["items"]
                         # outlined shutters count when a reading says the building has them
                         if i["kind"] != "shutter" or form.get("shutters") or features.get("shutters")]
         ctx["lofts"] = str((read or {}).get("kind")) == "barn"
     outlines = _json(out / f"{stem}.outlines.json")
     if outlines and facts.get("ok"):
-        from . import massing, porches
+        from . import massing
         mask = np.array(Image.open(work / "mask.png")) > 127
         clear = mask & ~(np.array(Image.open(work / "occluders.png")) > 127)
-        ctx["porches"] = porches.settle(outlines.get("porches"), facts["frame"], photo.size)
+        ctx["porches"] = now["porches"]
         ctx["trim"] = form.get("trim_colour")
         ctx["has"] = ((read or {}).get("looks") or {}).get("features") or {}
-        ctx["blocks"] = massing.settle(outlines.get("blocks"), mask)
-        if pf is not None and (ctx["porches"] or ctx["has"].get("porch") is False and ctx["has"].get("veranda") is False
-                               and ctx["has"].get("portico") is False):
-            pf["porches"] = [i["box"] for i in ctx["porches"]]
-        drawn, windows = [i for i in ctx.get("items") or [] if i["kind"] == "shutter"], len((pf or {}).get("openings", {}) and
-                                                                                         pf["openings"]["window"] or [])
-        if pf is not None and windows and drawing:
+        ctx["blocks"] = now["blocks"]
+        if pf is not None and now["porch_boxes"] is not None:
+            pf["porches"] = now["porch_boxes"]
+        drawn, windows = [i for i in now["items"] if i["kind"] == "shutter"], len((pf or {}).get("openings", {}) and
+                                                                                   pf["openings"]["window"] or [])
+        # (outlined where no reading has them, or the other way round: not settled, and not scored)
+        if pf is not None and windows and drawing and bool(drawn) == bool(form.get("shutters") or ctx["has"].get("shutters")):
             pf["shutters"] = min(1.0, len(drawn) / (2.0 * windows))
         x0, y0, x1, y1 = facts["frame"]
         for b in ctx["blocks"]:                        # its front wall in the building's frame
@@ -836,7 +873,7 @@ def summary(out: Path) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("stage", choices=("prepare", "roofs", "looks", "draw", "run", "judge", "summary"))
+    ap.add_argument("stage", choices=("prepare", "roofs", "looks", "draw", "settle", "run", "judge", "summary"))
     ap.add_argument("photos", nargs="*", type=Path, help="photos, or folders of <id>/photo.jpg")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--rounds", type=int, default=8)
@@ -856,7 +893,7 @@ def main(argv=None) -> int:
         print(json.dumps(summary(out), indent=1))
         return 0
     photos = photos_of(args.photos)
-    suffix = {"prepare": "photo", "run": "refine", "judge": "judge", "roofs": "read", "looks": "read", "draw": "drawing"}[args.stage]
+    suffix = {"prepare": "photo", "run": "refine", "judge": "judge", "roofs": "read", "looks": "read", "draw": "drawing", "settle": "settled"}[args.stage]
     if args.stage in ("roofs", "looks"):               # readings that have no such pass yet
         todo = [p for p in photos if (out / f"{stem_of(p)}.read.json").is_file() and (
             args.redo or args.stage not in (_json(out / f"{stem_of(p)}.read.json") or {}))]
@@ -894,6 +931,10 @@ def main(argv=None) -> int:
                 r = add_drawing(stem, out, vlm)
                 r["seconds"] += add_outlines(stem, out, vlm)["seconds"]
                 print(f"{stem}: {r['seconds']} s, {dict(Counter(i['kind'] for i in r['items']))}", flush=True)
+            elif args.stage == "settle":
+                r = add_settled(stem, out, vlm)
+                print(f"{stem}: {r['seconds']} s, side {r['side'] and r['side']['is']}, roofs {[w['is'] for w in r['ways']]}, "
+                      f"porches {[a['is'] for a in r['porches']]}", flush=True)
             elif args.stage == "prepare":
                 f = prepare(p, out, vlm, seg, args.roof_view)
                 print(f"{stem}: {time.time() - t:.0f} s, building {f['share']:.0%} of the photo, side {f['locate']['side']}, "
