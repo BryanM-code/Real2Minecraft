@@ -4,7 +4,8 @@ MapAnything (`facebook/map-anything-apache`, Apache 2.0) turns the photo into a 
 pixel, in metres. The building's points (its pixels from `refine prepare`'s segmentation)
 are levelled and turned so the walls run along the axes; their extent along the front is the
 width, away from it the depth, and upwards the height. Each window and door box the vision
-model found is placed on its wall (`opening_positions`).
+model found is placed on its wall (`opening_positions`), and the points inside each
+outlined roof say which way it runs (`roof_ways`).
 
 From the repository's root, in the measuring environment (MapAnything), after `refine prepare`
 has run into the same --out:
@@ -257,10 +258,66 @@ def level_frame(views: list, normals: np.ndarray, max_tilt: float = 15.0) -> tup
     return R, tilt, wall_share
 
 
-def measure_views(views: list, masks: list, openings: list | None = None) -> dict:
+SLOPE, WALL = 0.5, 0.75      # this share of a roof's surface sloping up to the camera, or upright: which way it runs
+
+
+def _wide_normals(points: np.ndarray, valid: np.ndarray, reach: int) -> tuple:
+    """`map_normals` over `reach` pixels each way (a roof's surface, not its tiles), at the points' own places."""
+    n, ok, s = np.zeros_like(points), np.zeros(valid.shape, bool), reach
+    c = np.cross(points[s:-s, 2 * s:] - points[s:-s, :-2 * s], points[2 * s:, s:-s] - points[:-2 * s, s:-s])
+    long_ = np.linalg.norm(c, axis=-1)
+    ok[s:-s, s:-s] = valid[s:-s, s:-s] & valid[s:-s, 2 * s:] & valid[s:-s, :-2 * s] & valid[2 * s:, s:-s] & valid[:-2 * s, s:-s] & (long_ > 0)
+    n[s:-s, s:-s] = c / np.maximum(long_, 1e-12)[..., None]
+    return n, ok
+
+
+def roof_ways(view: dict, mask: np.ndarray, up: np.ndarray, blocks: list) -> list:
+    """Which way the roof of each outlined block (`massing.settle`) runs, from the points inside its outlined roof
+    alone: a surface that slopes up and away from the block's front wall is a slope ("x": the ridge runs along the
+    front), one that stands upright is a gable's wall ("z"); None where it is neither clearly. A slope is hardly ever
+    mistaken; an upright surface may also be a parapet or a dormer. [{"way", "slope", "wall", "points"}]."""
+    pts = np.asarray(view["pts"], np.float64)
+    h, w = pts.shape[:2]
+    n, ok = _wide_normals(pts, np.asarray(mask, bool) & np.asarray(view["mask"], bool), max(2, w // 130))
+    n = np.where(((n * (np.asarray(view["cam2world"])[:3, 3] - pts)).sum(-1) < 0)[..., None], -n, n)
+
+    def inside(x0, y0, x1, y1):
+        win = slice(int(y0 * h), max(int(y0 * h), int(y1 * h)) + 1), slice(int(x0 * w), int(x1 * w) + 1)
+        return n[win][ok[win]]
+    out = []
+    for b in blocks:
+        (x0, x1), eave, foot, top = b["span"], b["wall"][1], b["wall"][3], b["top"]
+        x0, x1 = x0 + 0.04 * (x1 - x0), x1 - 0.04 * (x1 - x0)
+        rec = {"way": None, "slope": 0.0, "wall": 0.0, "points": 0}
+        out.append(rec)
+        front = inside(x0, eave + 0.1 * (foot - eave), x1, foot - 0.1 * (foot - eave))
+        front = front[np.abs(front @ up) < 0.3]
+        if not top or len(front) < 30:
+            continue
+        front = front - (front @ up)[:, None] * up
+        front /= np.linalg.norm(front, axis=1)[:, None]
+        c = np.median(front, 0)
+        for _ in range(4):                             # the way most of its front wall faces
+            near = front @ c > 0.85
+            c = front[near].mean(0) if near.sum() > 10 else c
+            c = c / max(np.linalg.norm(c), 1e-9)
+        low = min(eave, top[3])
+        roof = inside(x0, top[1], x1, low - 0.08 * (low - top[1]))
+        if len(roof) < 100:
+            continue
+        rise, ahead, aside = roof @ up, roof @ c, np.abs(roof @ np.cross(up, c))
+        slope = float(((rise >= 0.35) & (ahead > 0.25) & (ahead > aside)).mean())
+        wall = float(((rise < 0.3) & (ahead > 0.6)).mean())
+        rec.update(way="x" if slope >= SLOPE else "z" if wall >= WALL else None, slope=round(slope, 2), wall=round(wall, 2),
+                   points=len(roof))
+    return out
+
+
+def measure_views(views: list, masks: list, openings: list | None = None, blocks: list | None = None) -> dict:
     """Width / depth / height (reconstruction units: metres without hints) of the masked
     points, the facade being the wall axis that faces the first camera; with `openings` (the
-    photo's boxes) also where each is on the building (`opening_positions`)."""
+    photo's boxes) also where each is on the building (`opening_positions`), with `blocks` (its
+    outlined blocks) which way their roofs run (`roof_ways`)."""
     P, N = fused_points(views, masks)
     R, levelling_deg, wall_share = level_frame(views, N)
     q = P @ R.T
@@ -284,6 +341,8 @@ def measure_views(views: list, masks: list, openings: list | None = None) -> dic
            "wall_share": wall_share, "points": int(len(P))}
     if openings:
         rec["openings"] = opening_positions(views[0], np.asarray(masks[0], bool), R, openings)
+    if blocks:
+        rec["roofs"] = roof_ways(views[0], np.asarray(masks[0], bool), R[1], blocks)
     return rec
 
 
@@ -295,6 +354,7 @@ def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     from PIL import Image
+    from .massing import settle
     from .refine import photos_of, stem_of
     args.out.mkdir(parents=True, exist_ok=True)
     prepared = []
@@ -319,7 +379,9 @@ def main(argv=None) -> int:
         mask = np.array(Image.fromarray(a).resize((w, h), Image.NEAREST))
         facts = args.out / f"{stem}.photo.json"       # `refine prepare`'s window and door boxes
         openings = json.loads(facts.read_text(encoding="utf-8")).get("openings") if facts.is_file() else None
-        rec = {"id": stem, "cutout": ok, "mask_share": float(a.mean()), **measure_views(views, [mask], openings),
+        outlines = args.out / f"{stem}.outlines.json"
+        blocks = settle(json.loads(outlines.read_text(encoding="utf-8")).get("blocks"), a) if outlines.is_file() else None
+        rec = {"id": stem, "cutout": ok, "mask_share": float(a.mean()), **measure_views(views, [mask], openings, blocks),
                "seconds": round(time.time() - t, 1)}
         (args.out / f"{stem}.measure.json").write_text(json.dumps(rec, indent=1), encoding="utf-8")
         print(f"{stem}: {rec['width_m']:.1f} x {rec['depth_m']:.1f} x {rec['height_m']:.1f} m "

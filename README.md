@@ -91,12 +91,14 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
    balcony with what holds it up (`porches.py`).
    These answers sometimes contradict each other. Where they do, the model is asked again about
    that very spot, in a red box (`arbiter.py`): which way a roof runs, whether an outlined
-   section is one or only a side wall, whether a porch is really there. Each is asked at least
-   twice with the choices reversed, and only a clear answer is acted on.
+   section is one or only a side wall, whether a porch is really there, and whether each
+   outlined chimney and dormer is one. Each is asked at least twice with the choices reversed,
+   and only a clear answer is acted on.
 2. **Find the building** (`segment.py`): a segmentation model (EoMT) picks out the building's
    pixels, leaving out trees, cars and sky.
 3. **Measure** (`measure.py`): MapAnything turns the photo into 3D points in metres, giving
-   the building's size and its place in front of the camera.
+   the building's size and its place in front of the camera, and which way each outlined
+   roof runs.
 4. **Compose** (`compose.py`, `facade.py`, `styles.py`, `materials.py`): all of that becomes a
    blueprint (parts, roofs, openings); each part's blocks are matched to the material and colour
    the model named and to the photo's own pixels; anything the builder can't do is listed as a
@@ -106,7 +108,8 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
 6. **Check and correct** (`refine.py`, `camera.py`, `score.py`, `edits.py`): the photo's camera
    and the building's height, depth and width are fitted together to the photo's outline, for its
    parts as read and for its blocks as outlined; the better match is kept. Each
-   window and door goes on the wall its box covers seen through that camera. So does what was
+   window and door goes on the wall its box covers seen through that camera, at its place
+   between that wall's outlined edges and in the photo's own rows, and the floors follow. So does what was
    traced (`front.py`): patches of brick or stone, porches, set-back entries, shutters, extra
    gables. A kind of outline the build matches the photo clearly better without is left out. The
    build is drawn through that camera and compared with the photo (outline,

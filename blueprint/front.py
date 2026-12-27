@@ -18,7 +18,7 @@ import math
 
 import numpy as np
 
-from .facade import _on_plane, _rays, lander, on_wall
+from .facade import _on_plane, _rays, aligned, lander, on_wall
 from .spec import PITCHES, load, material_index, wall_rows
 
 NOT_WALLS = ("dormer", "column", "pillar", "chimney", "railing", "retaining", "balustrade", "porch wall")  # outlined as walls, they stand off the wall
@@ -112,15 +112,15 @@ def add_gables(bp: dict, items: list, cam: dict) -> tuple:
     return load(bp), added
 
 
-def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | None = None) -> tuple:
+def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | None = None, spans: list | None = None) -> tuple:
     """(blueprint, notes): the drawing's walls, porches, shutters, bays, chimneys and dormers on a
     build whose windows and doors are placed. `bays`: whether the reading says the building has bay
     windows (an outline alone is often a plain window); `words`: {mass id: [its wall as each reading
-    has it]}, for the shade."""
+    has it]}, for the shade; `spans`: the front walls as outlined (`facade.aligned`)."""
     from .build import build
     bp = load(copy.deepcopy(bp))
     b = build(bp)
-    land, notes = lander(bp, b, cam), []
+    land, move, notes = lander(bp, b, cam), aligned(bp, b, cam, spans), []
     found, gables = [], [i["box"] for i in items if i["kind"] == "gable"]
     for i in items:
         if i["kind"] == "wall" and any(p in str(i.get("part")).lower() for p in NOT_WALLS):
@@ -128,7 +128,7 @@ def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | N
         if i["kind"] == "porch_roof" and any(_same(i["box"], g) for g in gables):
             continue                                   # one outline called both: the gable
         if i["kind"] in ("wall", "post", "porch_roof", "shutter", "bay", "dormer"):
-            at = land(i["box"])
+            at = land(move(i["box"]) if i["kind"] in ("wall", "shutter") else i["box"])      # (a porch runs past its wall)
             if at and at["side"] == "south":
                 found.append(dict(i, **at))
     of = lambda kind: [i for i in found if i["kind"] == kind]      # noqa: E731
@@ -138,7 +138,10 @@ def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | N
     _porches(bp, of("porch_roof"), of("post"), any(i["kind"] == "railing" for i in items), notes)
     _shutters(bp, items, of("shutter"))
     _bays(bp, of("bay") if bays else [])
-    _on_roof(bp, b, cam, items)
+    if any(i.get("sure") for i in items):
+        _roof_items(bp, b, cam, items, move)
+    else:
+        _on_roof(bp, b, cam, items)
     return load(bp), notes
 
 
@@ -180,13 +183,21 @@ def _one(a: dict, b: dict) -> bool:
     from .edits import _alike
     if a is b:
         return True
-    if a.get("material") != b.get("material") or "patch" in (a.get("part"), b.get("part")):
+    if "patch" in (a.get("part"), b.get("part")):
         return False
-    if a.get("colour") == b.get("colour") or _alike({k: a.get(k) for k in ("material", "colour")},
-                                                    {k: b.get(k) for k in ("material", "colour")}):
-        return True
     la, lb = a.get("lab"), b.get("lab")
-    return bool(la and lb) and math.hypot(0.4 * (la[0] - lb[0]), la[1] - lb[1], la[2] - lb[2]) < 9.0
+    off = math.hypot(0.4 * (la[0] - lb[0]), la[1] - lb[1], la[2] - lb[2]) if la and lb else math.inf
+    if a.get("material") != b.get("material"):         # brick called plaster further along: one of them has no colour
+        return off < 6.0 and not (_said(a) and _said(b)) and "glass" not in (a.get("material"), b.get("material"))
+    return not (_said(a) and _said(b)) or a.get("colour") == b.get("colour") or off < 9.0 or _alike(
+        {k: a.get(k) for k in ("material", "colour")}, {k: b.get(k) for k in ("material", "colour")})
+
+
+def _said(item: dict) -> bool:
+    """Whether an outline's label gives its wall a colour: "brick" or "wood siding" for one says nothing."""
+    from .drawing import MATERIALS, word_of
+    word = str(item.get("colour") or "").strip().lower()
+    return bool(word) and word_of(word, MATERIALS) is None
 
 
 def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
@@ -194,7 +205,7 @@ def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
     colours over it, the biggest first, their edges on the wall's ends and storey lines where near;
     the painted wall is given back as panels. A ground floor read as one other material stands
     unless the drawing shows its wall differently."""
-    from .materials import block_lab
+    from .materials import block_lab, word_lab
     walls = {}
 
     def size(i, low=0.0, high=math.inf):
@@ -233,6 +244,10 @@ def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
                 for q in bp["masses"]:
                     if q is not m and ((q.get("materials") or {}).get("wall") or bp["materials"].get("wall")) == before:
                         q["materials"] = dict(q.get("materials") or {}, wall=wall)
+        # (its biggest outline may be of another colour than the wall is said to be, a glazed front's: painted as such)
+        said = [lab for lab in (word_lab(str(r.get("colour") or "")) for r in words.get(m["id"]) or [] if isinstance(r, dict)) if lab]
+        named = word_lab(str(main.get("colour") or ""))
+        other = not read and named and said and min(math.dist(named, lab) for lab in said) > 25
         walls[m["id"]] = wall
         grid = np.full((rows, w), wall, object)
         if low:
@@ -247,7 +262,10 @@ def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
             j0, j1 = round(_near(max(0.0, i["j0"]), lines)), round(_near(min(float(rows), i["j1"]), lines))
             if t1 - t0 < 2 or j1 - j0 < 2:
                 continue
-            block = wall if _one(i, main) else walls[whole["mass"]["id"]] if whole and whole["mass"]["id"] in walls \
+            # (a stretch of what the part is said to be, and no colour given: its shade is the light's)
+            plain = i.get("part") != "patch" and not _said(i) and any(
+                isinstance(r, dict) and r.get("material") == i.get("material") for r in words.get(m["id"]) or [])
+            block = wall if plain or not other and _one(i, main) else walls[whole["mass"]["id"]] if whole and whole["mass"]["id"] in walls \
                 and _one(i, whole) else _block([i], i, white, wall)
             if math.dist(block_lab(block), block_lab(wall)) < 9.0:
                 block = wall
@@ -423,8 +441,70 @@ def _bays(bp: dict, drawn: list) -> None:
                                "h": int(h), "depth": 1})
 
 
+def _roof_height(b: dict, m: dict, x: int, back: int) -> int:
+    """The first row above a part's roof, over column `x`, `back` blocks behind its front wall."""
+    from .build import LABELS
+    x0, y0, z0 = b["origin"]
+    col = b["labels"][int(np.clip(x - x0, 0, b["dims"][0] - 1)), :, int(np.clip(m["z"] + m["d"] - 1 - back - z0, 0, b["dims"][2] - 1))]
+    rows = np.nonzero(np.isin(col, [LABELS.index(k) for k in ("roof", "wall", "base", "trim")]))[0]
+    return int(rows[-1]) + 1 + y0 if len(rows) else m["y"] + wall_rows(m) + 1
+
+
+def _roof_items(bp: dict, b: dict, cam: dict, items: list, move) -> None:
+    """The chimneys and dormers looked at close up (`arbiter.rooftop`), instead of compose's: each on the part it stands
+    on, at its place along that part's front; a chimney at the ridge, as high as drawn, a dormer on a slope that faces
+    the front."""
+    masses = [m for m in _boxes(bp) if m["w"] >= 5]
+
+    def spot(i, back, ok):
+        """(part, x of the outline's left and right, its top row) of the part an outline stands on, by its foot."""
+        best = None
+        for m in masses:
+            if not ok(m):
+                continue
+            ray = _rays([move(i["box"])], b, cam)[0]
+            at = [_on_plane(ray(s, t), dict(m, d=m["d"] - back(m)), "south") for s, t in ((0.0, 0.8), (1.0, 0.8), (0.5, 0.0))]
+            if None in at:
+                continue
+            mid = (at[0][0] + at[1][0]) / 2
+            out = max(0.0, 0.5 - mid, mid - m["w"] + 0.5)
+            foot = abs(_on_plane(ray(0.5, 1.0), dict(m, d=m["d"] - back(m)), "south")[1] - wall_rows(m))
+            if out <= max(2.5, 0.2 * m["w"]) and (best is None or (out, foot) < best[0]):
+                best = (out, foot), m, m["x"] + at[0][0], m["x"] + at[1][0], m["y"] + at[2][1]
+        return best and best[1:]
+    for kind in ("chimney", "dormer"):
+        drawn = sorted((i for i in items if i["kind"] == kind), key=lambda i: i["box"][0])
+        if not drawn:
+            continue
+        new = []
+        for i in drawn:
+            if kind == "chimney":
+                at = spot(i, lambda m: m["d"] // 2, lambda m: True)
+                if at is None:
+                    continue
+                m, x0, x1, top = at
+                w = 3 if x1 - x0 >= 3.5 and m["w"] >= 12 else 2
+                x = max(m["x"], min(m["x"] + m["w"] - w, int(round((x0 + x1 - w) / 2))))
+                z = m["z"] + m["d"] // 2 - 1
+                roof = max(_roof_height(b, m, x + k, m["d"] // 2) for k in range(w))
+                if not any(abs(f["x"] - x) <= w and abs(f["z"] - z) <= 2 for f in new):
+                    new.append({"kind": "chimney", "x": x, "z": z, "w": w, "d": 2, "top": roof + int(np.clip(round(top - roof), 2, 6))})
+                continue
+            at = spot(i, lambda m: 2, lambda m: m["roof"]["type"] in ("gable", "hip", "mansard", "gambrel", "cross_gable")
+                      and m["roof"].get("ridge", "x") == "x")
+            if at is None:
+                continue
+            m, x0, x1, _ = at
+            w = 3 if x1 - x0 >= 6 and m["w"] >= 14 else 2
+            u = max(1, min(m["w"] - w - 1, int(round((x0 + x1 - w) / 2 - m["x"]))))
+            if not any(f["mass"] == m["id"] and u < f["u"] + f["w"] + 2 for f in new):
+                new.append({"kind": "dormer", "mass": m["id"], "side": "south", "u": u, "w": w, "h": 2})
+        if new:
+            bp["features"] = [f for f in bp["features"] if f["kind"] != kind] + new
+
+
 def _on_roof(bp: dict, b: dict, cam: dict, items: list) -> None:
-    """The chimneys and dormers compose drew, moved to where the drawing has them: as many as drawn."""
+    """The chimneys and dormers where the drawing has them, as many as drawn; compose's own where it has none."""
     masses = _boxes(bp)
     if not masses:
         return

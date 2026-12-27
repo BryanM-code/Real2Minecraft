@@ -1624,8 +1624,9 @@ class Drawing(unittest.TestCase):
         from unittest import mock
         from blueprint import refine
         ctx = {"items": [{"kind": "wall"}, {"kind": "post"}, {"kind": "lawn"}]}
-        score = lambda state, c: {"scores": {"total": 1}, "state": state,       # noqa: E731
-                                  "measured": 0.5 - 0.1 * any(i["kind"] == "post" for i in c["items"])}
+        def score(state, c):
+            got = 0.5 - 0.1 * any(i["kind"] == "post" for i in c["items"])
+            return {"scores": {"outline": (got, "")}, "state": state, "measured": got}
         with mock.patch.object(refine, "evaluate", score):
             got = refine.without_poor(score({}, ctx), ctx, lambda *a: None)
         self.assertEqual([i["kind"] for i in ctx["items"]], ["wall", "lawn"])
@@ -1663,6 +1664,105 @@ class Drawing(unittest.TestCase):
         self.assertIn("glass", cell(b, 4, 2, 9)[1])
         self.assertNotIn("glass", cell(b, 4, 0, 9)[1])
         self.assertNotEqual(cell(b, 1, 1, 10)[1], cell(b, 4, 4, 10)[1])    # a lintel, no side posts
+
+
+class PhotoPlaces(unittest.TestCase):
+    """Windows, chimneys and wall colours where the photo has them, although the build's walls are not quite its walls."""
+    CAM = Drawing.CAM
+
+    def bp(self, **more):
+        return load({"materials": {"wall": "bricks"},
+                     "masses": [{"id": "p0", "x": 0, "z": 0, "w": 21, "d": 11, "y": 0, "storeys": 2, "storey_h": 5,
+                                 "roof": {"type": "gable", "ridge": "x", "pitch": 0.5, "overhang": 1}}], **more})
+
+    def test_a_box_keeps_its_place_on_the_outlined_wall(self):
+        from blueprint.facade import aligned
+        bp = self.bp()
+        b, wall = build(bp), Drawing.item(self, bp, "wall", 0, 21, 0, 10)["box"]
+        photo = [wall[0], wall[1] + 0.1, wall[2] - 0.1, wall[3]]             # the photo's wall: lower and narrower
+        move = aligned(bp, b, self.CAM, [photo])
+        np.testing.assert_allclose(move(photo), wall, atol=0.03)
+        half = [photo[0], photo[1], (photo[0] + photo[2]) / 2, photo[3]]
+        self.assertAlmostEqual(move(half)[2], (wall[0] + wall[2]) / 2, delta=0.03)
+        small = [0.4, 0.6, 0.5, 0.7]
+        got = move(small, False)                                             # an opening keeps about its size
+        self.assertLess(abs((got[3] - got[1]) / 0.1 - 1), 0.16)
+        self.assertEqual(aligned(bp, b, self.CAM, None)(small), small)
+        self.assertEqual(aligned(bp, b, self.CAM, [[0.0, 0.9, 0.1, 1.0]])(small), small)     # not the same wall
+
+    def test_windows_stand_in_the_photos_rows(self):
+        from blueprint.facade import _floors_under, _gable_rows, _rows_of
+        m = self.bp()["masses"][0]
+        rows = _rows_of([(1.2, 3.9, 0), (0.8, 4.1, 1), (6.3, 8.8, 2), (5.8, 9.1, 3)], m, [])
+        self.assertEqual([sorted(r[2]) for r in rows], [[0, 1], [2, 3]])
+        self.assertGreaterEqual(rows[1][0], rows[0][0] + rows[0][1] + 1)     # wall between them
+        floors = _floors_under(m, rows)
+        self.assertEqual(floors[0], 0)
+        self.assertTrue(all(not y <= f < y + h for f in floors for y, h, _ in rows))
+        self.assertEqual(_floors_under(m, [[4, 3, [0]]]), [0])               # high over a plinth: no floor below it
+        self.assertEqual(_rows_of([(1.0, 3.0, 0)], m, [[2, 2, [9]]])[0][:2], [2, 2])         # a side wall follows the front
+        up = _gable_rows([(12, 14, 0, 18), (12.4, 14.6, 1, 18), (12, 14, 2, 11)], m)
+        self.assertEqual(up[0], up[1])
+        self.assertIsNone(up[2])                                             # no room under the slope
+
+    def test_chimneys_and_dormers_looked_at_close_up(self):
+        from blueprint.arbiter import apply, standing
+        from blueprint.front import draw_on
+        thing = lambda x, votes, said=None: {"box": [x, 0.05, x + 0.05, 0.2], "said": said, "votes": votes,      # noqa: E731
+                                             "is": votes[0] if votes[0] == votes[1] else None}
+        things = [thing(0.1, ["gable", "gable"]), thing(0.4, ["chimney", "chimney"]), thing(0.7, ["wall", "other"], "chimney")]
+        self.assertEqual(standing(things, "chimney", 0), [things[1]["box"]])
+        dark = [thing(0.1, ["gable", "gable"], "chimney"), thing(0.7, ["other", "other"], "chimney")]
+        self.assertEqual(len(standing(dark, "chimney", 2)), 2)               # two readings of three have both
+        self.assertEqual(standing(dark, "chimney", 0), [])
+        read = {"form": {"parts": [], "dormers": 2, "chimneys": 0}}
+        traced = [{"kind": "dormer", "box": [0.1, 0.1, 0.2, 0.2]}, {"kind": "wall", "box": [0, 0, 1, 1]}]
+        now = apply({"rooftop": things}, read, [], [], traced)
+        self.assertEqual([i["kind"] for i in now["items"]], ["wall", "chimney"])
+        self.assertEqual((now["read"]["form"]["dormers"], now["read"]["form"]["chimneys"]), (0, 1))
+        wide = [thing(0.4, ["dormer", "dormer"], "chimney")]
+        self.assertEqual(standing(wide, "dormer", 0), [])                    # the description has a chimney, no dormer
+        self.assertEqual(len(standing(wide, "chimney", 1)), 1)
+        gables = [{"kind": "gable", "box": [0.4, 0.06, 0.45, 0.2]}, {"kind": "gable", "box": [0.2, 0.0, 0.8, 0.5]}]
+        real = {"form": {"parts": [], "dormers": 1, "chimneys": 0}}
+        now = apply({"rooftop": [thing(0.4, ["dormer", "dormer"], "dormer")]}, real, [], [], gables)
+        self.assertEqual([(i["kind"], i["box"][0]) for i in now["items"]], [("gable", 0.2), ("dormer", 0.4)])
+        self.assertEqual(apply({}, read, [], [], traced)["items"], traced)   # not asked: as traced
+        bp = self.bp()
+        drawn = [Drawing.item(self, bp, "chimney", 15, 17, 12, 18, sure=True), Drawing.item(self, bp, "dormer", 4, 8, 10, 14, sure=True)]
+        got = {f["kind"]: f for f in draw_on(bp, drawn, self.CAM)[0]["features"]}
+        self.assertEqual(set(got), {"chimney", "dormer"})
+        self.assertGreater(got["chimney"]["x"], 11)
+        self.assertLess(got["dormer"]["u"], 9)
+
+    def test_a_shaded_stretch_is_the_same_wall(self):
+        from blueprint.front import _one
+        from blueprint.refine import same_walls
+        lit = {"material": "brick", "colour": "red", "lab": [55, 30, 20]}
+        self.assertTrue(_one(dict(lit, colour="brick", lab=[20, 5, 5]), lit))         # no colour given: shade
+        self.assertFalse(_one(dict(lit, material="stone", colour="grey", lab=[55, 0, 0]), lit))
+        read = {"form": {"wall": {"material": "brick", "colour": "red"}, "parts": [{"part": "main"}]},
+                "looks": {"parts": [{"wall": {"material": "stone", "colour": "grey"}}]}}
+        block = {"block": "main", "wall": [0, 0, 1, 1], "at": [0, 0, 1, 1]}
+        same_walls(read, [block], [{"kind": "wall", "material": "stone", "box": [0, 0, 1, 1]}])
+        self.assertEqual(read["looks"]["parts"][0]["wall"]["material"], "stone")      # the outlines agree with the look
+        same_walls(read, [block], [{"kind": "wall", "material": "brick", "box": [0, 0, 1, 1]}])
+        self.assertEqual(read["looks"]["parts"][0]["wall"]["material"], "brick")
+
+    def test_which_way_a_roof_runs_in_3d(self):
+        from blueprint.arbiter import _measured
+        from blueprint.measure import roof_ways
+        v, u = np.mgrid[0:200, 0:260].astype(float)
+        see = np.ones((200, 260), bool)
+        blocks = [{"block": "main", "wall": [0.1, 0.6, 0.9, 0.95], "top": [0.1, 0.2, 0.9, 0.6], "span": [0.1, 0.9], "roof": "gable end"}]
+        x, y = (u - 130) / 20, (v - 100) / 20                                # y down, z away from the camera
+        for depth, way in ((10 + np.maximum(0, 1 - y), "x"), (np.full_like(x, 10.0), "z")):
+            view = {"pts": np.stack([x, y, depth], -1), "mask": see, "cam2world": np.eye(4)}
+            got = roof_ways(view, see, np.array([0.0, -1.0, 0.0]), blocks)
+            self.assertEqual(got[0]["way"], way)
+        parts = [{"part": "main", "roof_seen": {"front_top": "triangle"}}]
+        self.assertEqual([w["is"] for w in _measured([], blocks, parts, [{"way": "x"}])], ["x"])
+        self.assertEqual(_measured([], blocks, parts, [{"way": "z"}]), [])   # an upright surface alone proves nothing
 
 
 class Outlined(unittest.TestCase):

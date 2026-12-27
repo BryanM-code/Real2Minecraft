@@ -6,6 +6,8 @@ the walls they cover, in place of the typical ones.
 """
 from __future__ import annotations
 
+import numpy as np
+
 from .facade import _rays, lander, on_wall
 from .massing import box_of, objects
 from .spec import wall_rows
@@ -85,7 +87,7 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
     porch with neither an outline nor a yes goes. `spans`: the front walls of parts p0, p1, ... in the photo's frame,
     when they are outlined: a porch then stands on the wall it is outlined on, whatever the camera says. Returns what was placed, in words."""
     land = lander(bp, b, cam)
-    new, notes, used = [], [], []
+    new, notes, used, one = [], [], [], {}
     spots = []
     for i in sorted(items, key=lambda i: i["box"][0] - i["box"][2]):
         at = land(i["box"])
@@ -150,10 +152,17 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
                 new.append(dict(base, kind="veranda", depth=depth, levels=min(levels, len(floors) + 1), support=held, posts=posts))
             else:
                 high = max(3, min(rows - 1, round(at["j1"]) - (depth + 1) // 2, first + 2))
+                one.setdefault(tuple(i["box"]), []).append(len(new))
                 new.append(dict(base, kind="porch", depth=depth, height=int(high), deck=i["what"] in ("porch", "veranda"),
                                 railing=i["rail"] != "none", support=held, posts=posts, wrap=False))
         used.append(m["id"])
         notes.append(f"{i['what']} on {m['id']}'s {side} wall, {i['held']}")
+    by_id = {m["id"]: m for m in bp["masses"]}
+    for ks in one.values():                            # one porch along several parts has one roof
+        level = float(np.median([by_id[new[k]["mass"]]["y"] + new[k]["height"] for k in ks for _ in range(new[k]["w"])]))
+        for k in ks:
+            m = by_id[new[k]["mass"]]
+            new[k]["height"] = int(max(3, min(wall_rows(m) - 1, round(level) - m["y"])))
     ground, high = [f for f in new if f["kind"] != "balcony"], [f for f in new if f["kind"] == "balcony"]
     drop = set()
     if ground or has.get("porch") is False and has.get("veranda") is False and not items:

@@ -7,7 +7,9 @@ twice or more with the choices the other way round, and only a clear answer chan
 
 - which way a block's roof runs, where the roof questions and the outlines differ (`WAY`);
 - whether an outlined block is one, or only the side wall of the block next to it (`SIDE`);
-- whether a porch stands where one reading has it and another has none (`PORCH`).
+- whether a porch stands where one reading has it and another has none (`PORCH`);
+- whether each outlined chimney and dormer is one (`ROOFTOP`, `THING`): asked to outline a list of
+  things, the model finds one of each, a gable's window for a dormer and a spire for a chimney.
 
 `settle` finds and asks them, `apply` gives a photo's facts with what was settled.
 """
@@ -40,6 +42,22 @@ PORCHES = (("porch", "a porch or covered entrance: a low roof, or a roof on colu
            ("roof", "part of the building's own roof, over its rooms, or an eave"),
            ("wall", "wall, windows, a cornice, a band or a sign: nothing stands out over an open space"),
            ("awning", "a cloth awning or a shutter"), ("other", "something else, or another building"))
+
+
+ROOFTOP = """Look only at the roof of the main building in this photo. Outline each dormer (an upright window with its own small roof, standing out of the
+sloping roof; a window in a gable wall or lying flat in the roof is none) and each chimney (a brick, stone or metal stack for smoke; a spire, a
+turret or an ornament is none). JSON only: a list of {"bbox_2d": [x1, y1, x2, y2], "label": "dormer|chimney, <colour>"}. A roof with none of these: []."""
+THING = """What is inside the red box, on this building?
+LIST
+Reply with JSON only: {"answer": "WORDS"}"""
+THINGS = (("dormer", "a dormer: an upright window with its own small roof, standing out of the sloping roof"),
+          ("gable", "the pointed top of the building's own wall, or a window in that wall"),
+          ("skylight", "a window lying flat in the slope of the roof"),
+          ("chimney", "a chimney: a brick, stone or metal stack that smoke comes out of"),
+          ("tower", "a turret, cupola, spire, pinnacle or ornament"),
+          ("wall", "a plain window, a wall, a part of the roof or a pipe"), ("other", "something else, or another building"))
+ROOFTOPS = ("chimney", "dormer")
+MOST = 10                # outlined chimneys and dormers looked at per photo
 
 
 def _boxed(photo, box):
@@ -135,6 +153,38 @@ def disputed_porches(facts: dict, read: dict, porches: list, items: list) -> lis
     return [{"box": [*b[:3], 1.0], "roof": b, "from": "trace"} for b in traced[:2]]
 
 
+def rooftop(vlm, photo, frame, items: list) -> list:
+    """Every chimney and dormer outlined on a photo, by the tracing (`items`) and by a question about the roof alone,
+    looked at close up: [{"box", "said" (the roof question's name for it), "votes", "is"}], boxes as fractions of the building's frame."""
+    from .vision import boxes
+    x0, y0, x1, y1 = frame
+    found, kinds = [], []
+    for b in boxes(ask(*vlm, photo, ROOFTOP, 700)):
+        kinds.append("dormer" if "dormer" in b["label"].lower() else "chimney")
+        q = [v / 1000 * (photo.width, photo.height)[n % 2] for n, v in enumerate(b["box"])]
+        found.append([(q[0] - x0) / (x1 - x0), (q[1] - y0) / (y1 - y0), (q[2] - x0) / (x1 - x0), (q[3] - y0) / (y1 - y0)])
+    found += [i["box"] for i in items if i["kind"] in ROOFTOPS]
+    out = []
+    for n, b in enumerate(found):
+        if any(_over(b, o["box"]) > 0.4 for o in out) or b[3] - b[1] < 0.025 or len(out) >= MOST or not (-0.02 <= (b[0] + b[2]) / 2 <= 1.02):
+            continue                                   # (outlined twice, or on the building next door)
+        box = [x0 + b[0] * (x1 - x0), y0 + b[1] * (y1 - y0), x0 + b[2] * (x1 - x0), y0 + b[3] * (y1 - y0)]
+        votes = _pick(vlm, _close(_boxed(photo, box), box, 1.2, 1.0, 1.2), THING, THINGS)
+        out.append({"box": [round(float(v), 4) for v in b], "said": kinds[n] if n < len(kinds) else None, "votes": votes,
+                    "is": verdict(votes)})
+    return out
+
+
+def standing(things: list, kind: str, count: int) -> list:
+    """The boxes of the chimneys or dormers a photo has. Those the close-ups say are; but where the building's
+    description counts `count` of them and the question about the roof alone found about as many, those it found
+    (a chimney against the light is a "gable" from close by). A thin stroke is no chimney where the description has none, nor is a chimney a dormer there."""
+    said = [t["box"] for t in things if t.get("said") == kind]
+    sure = [t["box"] for t in things if t["is"] == kind
+            and (count or (t["box"][2] - t["box"][0] > 0.012 if kind == "chimney" else t.get("said") != "chimney"))]
+    return said if len(sure) < len(said) <= count + (count > 1) else sure
+
+
 def settle(vlm, photo, facts: dict, read: dict, blocks: list, porches: list, items: list) -> dict:
     """Every disagreement about a photo, asked: {"side": {...} | None, "ways": [...], "porches": [...]}, each with its
     "votes" and what they say. `blocks`, `porches` and `items` are the settled outlines (`massing`, `porches`, `front.framed`)."""
@@ -164,6 +214,7 @@ def settle(vlm, photo, facts: dict, read: dict, blocks: list, porches: list, ite
         votes = _pick(vlm, _close(_boxed(photo, box), box), PORCH, PORCHES)
         says = verdict(votes)
         out["porches"].append(dict(p, votes=votes, **{"is": None if says is None and "porch" in votes else says == "porch"}))
+    out["rooftop"] = rooftop(vlm, photo, facts["frame"], items)
     return out
 
 
@@ -172,11 +223,13 @@ def without_side(blocks: list, k: int) -> list:
     return [b for n, b in enumerate(blocks) if n != k]
 
 
-def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: list) -> dict:
+def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: list, roofs: list | None = None) -> dict:
     """What a photo's readings are once their disagreements are settled: {"read", "blocks", "porches", "items",
     "porch_boxes"}, copies where something changed. "porch_boxes": where the photo has porches, to score a build
-    against ([] none, None when that is not settled: then it is not scored)."""
+    against ([] none, None when that is not settled: then it is not scored). `roofs`: which way each outlined
+    block's roof runs in 3D (`measure.roof_ways`)."""
     settled = settled or {}
+    roofs = list(roofs or []) if len(roofs or []) == len(blocks) else [{}] * len(blocks)
     read, blocks = copy.deepcopy(read), copy.deepcopy(blocks)
     form = read.get("form") or {}
     parts = [p for p in form.get("parts") or [] if isinstance(p, dict)]
@@ -184,7 +237,7 @@ def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: 
     if side.get("is") == "side" and side["block"] < len(blocks):
         k = side["block"]
         gone = same_part(blocks, parts, k)
-        blocks = without_side(blocks, k)
+        blocks, roofs = without_side(blocks, k), without_side(roofs, k)
         if gone is not None:                           # the form has it as a part too
             if parts[gone].get("part") == "main":
                 parts[1 if gone == 0 else gone - 1]["part"] = "main"
@@ -192,7 +245,7 @@ def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: 
             for of, key in ((read, "roofs"), (read.get("looks") or {}, "parts")):      # (listed part by part)
                 if isinstance(of.get(key), list):
                     of[key] = [v for n, v in enumerate(of[key]) if n != gone]
-    for w in sorted(settled.get("ways") or [], key=lambda w: _wide(blocks, w["block"])):      # the widest block last
+    for w in sorted(_measured(settled.get("ways") or [], blocks, parts, roofs), key=lambda w: _wide(blocks, w["block"])):  # the widest last
         if w["block"] >= len(blocks) or w["part"] >= len(parts):
             continue
         b, p, way = blocks[w["block"]], parts[w["part"]], w["is"]
@@ -202,6 +255,16 @@ def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: 
         if WAYS.get(seen.get("front_top")) != way:
             seen["front_top"] = TOPS[way]
         p["ridge"] = "parallel" if way == "x" else "perpendicular"
+    if settled.get("rooftop") is not None:             # only the chimneys and dormers that are, and as many built
+        items = [i for i in items if i["kind"] not in ROOFTOPS]
+        for kind in ROOFTOPS:
+            count = form.get(kind + "s")
+            real = standing(settled["rooftop"], kind, count if isinstance(count, int) else 0)
+            items += [{"kind": kind, "box": list(b), "part": "roof", "colour": "", "sure": True} for b in real]
+            if real or any(t["is"] not in (kind, None) for t in settled["rooftop"]) and not any(kind in t["votes"] for t in settled["rooftop"]):
+                form[kind + "s"] = len(real)
+            if kind == "dormer":                       # one traced as a gable too is built once
+                items = [i for i in items if i["kind"] != "gable" or not any(min(_over(b, i["box"]), _over(i["box"], b)) > 0.5 for b in real)]
     asked = settled.get("porches") or []
     no = [a for a in asked if a["is"] is False]
     kept = [p for p in porches if p["what"] == "balcony" or not any(a["from"] == "outline" and _over(a["box"], p["box"]) > 0.9 for a in no)]
@@ -216,6 +279,21 @@ def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: 
     if any(a["is"] is None for a in asked) or not boxes and not none:
         boxes = None
     return {"read": read, "blocks": blocks, "porches": kept, "items": items, "porch_boxes": boxes}
+
+
+def _measured(ways: list, blocks: list, parts: list, roofs: list) -> list:
+    """The settled roof directions with what the 3D points show: a slope they see is one, whatever the answers
+    say; an upright wall (a parapet's, a dormer's too) decides only where the answers were split."""
+    from .massing import source_of
+    out = {w["block"]: dict(w) for w in ways}
+    for n, (b, src) in enumerate(zip(blocks, source_of(blocks, parts) if parts and blocks else [])):
+        way, asked = roofs[n].get("way"), out.get(n)
+        if way is None or "tower" in (b["block"], parts[src].get("part")):
+            continue
+        said = {way_of(b["roof"]), WAYS.get((parts[src].get("roof_seen") or {}).get("front_top"))}
+        if way == "x" and "z" in said or way == "z" and asked and verdict(asked.get("votes") or [None]) is None:
+            out[n] = {"block": n, "part": src, "is": way}
+    return list(out.values())
 
 
 def same_part(blocks: list, parts: list, k: int) -> int | None:

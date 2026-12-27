@@ -165,7 +165,7 @@ def wall_target(words, seen, white: float | None = None) -> tuple | None:
     # (an earth colour's name says more colour than such a wall has)
     earth = any(e in str(w) for w in words for e in EARTH)
     share = 0.15 if cs < 0.6 * cm and cm > 14 and not earth else 0.0 if cm < 6 and cs < 15 else 0.5
-    L = mean[0] + (brighter(s[0] - mean[0], True) if s[0] > mean[0] and cm < 14 and cs < 15 else
+    L = mean[0] + (brighter(s[0] - mean[0], True) if s[0] > mean[0] and (cm < 14 or earth) and cs < 15 else
                    float(np.clip(0.5 * (s[0] - mean[0]), -8, 14)))  # (dark is mostly shade)
     return float(L), *(float(v) for v in mean[1:] + share * (s - mean)[1:])
 

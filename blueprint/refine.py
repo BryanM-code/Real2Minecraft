@@ -352,6 +352,10 @@ def evaluate_bp(bp: dict, ctx: dict, state: dict | None = None, place: bool = Tr
     pic = picture(b, ctx["camera"], ctx["size"])
     bf = score.build_facts(pic["rgba"], pic["labels"], pic["parts"], len(b["parts"])) if pic else None
     pf = ctx["photo_facts"]
+    if bf is not None and pf is not None and pf.get("openings") and ctx.get("stand") and ctx.get("camera"):
+        from .facade import aligned                    # (a window is where it should be on its wall: walls count apart)
+        move = aligned(bp, b, ctx["camera"], ctx["stand"])
+        pf = dict(pf, openings={k: [move(q, False) for q in v] for k, v in pf["openings"].items()})
     if bf is not None and pf is not None and pf.get("openings3d") is not None:
         bf["openings3d"] = fractions(bp, b, ctx.get("side"))
     if bf is not None and pf is not None and pf.get("plan"):
@@ -379,13 +383,14 @@ def placed(bp: dict, ctx: dict) -> tuple:
         bp, _ = front.add_gables(bp, ctx["items"], ctx["camera"])
     if ctx.get("boxes"):
         bp, notes = place_openings(bp, ctx["boxes"], ctx["camera"], ctx.get("side"), ctx.get("garages", True),
-                                   ctx.get("lofts", False))
+                                   ctx.get("lofts", False), ctx.get("stand"))
     elif ctx.get("openings3d"):
         bp, notes = place_openings_3d(bp, ctx["openings3d"], ctx.get("side"), ctx.get("garages", True))
     else:                                              # too many to box: compose's own rows of them
         notes = {"grown": [], "lost": []}
     if ctx.get("items") and ctx.get("camera"):
-        bp, more = front.draw_on(bp, ctx["items"], ctx["camera"], ctx.get("bays", True), ctx.get("walls"))
+        bp, more = front.draw_on(bp, ctx["items"], ctx["camera"], ctx.get("bays", True), ctx.get("walls"),
+                                 ctx.get("stand"))
         notes = dict(notes, drawn=more)
     if ctx.get("porches") is not None and ctx.get("camera"):
         from . import porches
@@ -426,7 +431,8 @@ def context(stem: str, out: Path) -> tuple:
     measure = trusted_measure(out, stem, facts)
     now = None                                         # its outlines and its reading, their disagreements settled
     if facts.get("ok") and read:
-        now = arbiter.apply(_json(out / f"{stem}.settled.json"), read, *outlines_of(stem, out, read, facts, photo.size))
+        now = arbiter.apply(_json(out / f"{stem}.settled.json"), read, *outlines_of(stem, out, read, facts, photo.size),
+                            (measure or {}).get("roofs"))
         read = now["read"]
     pf = None
     if facts.get("ok"):
@@ -493,8 +499,34 @@ def context(stem: str, out: Path) -> tuple:
         for b in ctx["blocks"]:                        # its front wall in the building's frame
             b["at"] = [(b["span"][0] * photo.width - x0) / (x1 - x0), (b["wall"][1] * photo.height - y0) / (y1 - y0),
                        (b["span"][1] * photo.width - x0) / (x1 - x0), (b["wall"][3] * photo.height - y0) / (y1 - y0)]
+        same_walls(read, ctx["blocks"], now["items"])
+        if len(ctx["blocks"]) == sum(isinstance(p, dict) for p in form.get("parts") or []):
+            ctx["stand"] = [b["at"] for b in ctx["blocks"]]     # where the photo has each part's front wall
         ctx["exact"] = massing.colours(np.array(photo), clear, ctx["blocks"], score.boxes_mask(boxes, mask.shape))
     return ctx, photo, read
+
+
+def same_walls(read: dict, blocks: list, items: list) -> None:
+    """Each part's wall as most readings have it (changed in place): where the question about the part's looks gives
+    another material than the form gives the building, and the walls outlined on the part's block are the form's, the
+    form's stands (a tower in shadow is no other stone)."""
+    from .massing import source_of
+    form, looks = read.get("form") or {}, (read.get("looks") or {}).get("parts") or []
+    parts = [p for p in form.get("parts") or [] if isinstance(p, dict)]
+    said = form.get("wall") if isinstance(form.get("wall"), dict) else {}
+    if not said.get("material") or not blocks or len(looks) != len(parts):
+        return
+    for b, src in zip(blocks, source_of(blocks, parts)):
+        wall, area = looks[src].get("wall") or {}, Counter()
+        if not wall or parts[src].get("wall") or wall.get("material") == said["material"]:
+            continue
+        x0, y0, x1, y1 = b["at"]
+        for i in items:
+            if i["kind"] == "wall" and i.get("material"):
+                q = i["box"]
+                area[i["material"]] += max(0.0, min(x1, q[2]) - max(x0, q[0])) * max(0.0, min(y1, q[3]) - max(y0, q[1]))
+        if area[said["material"]] > 0.6 * sum(area.values()):
+            looks[src]["wall"] = dict(said)
 
 
 def as_outlined(state: dict, ctx: dict) -> tuple:
@@ -506,7 +538,7 @@ def as_outlined(state: dict, ctx: dict) -> tuple:
         return None, None
     walls = ctx.get("walls") or {}
     return dict(state, form=form), dict(
-        ctx, colours=ctx["exact"], spans=[b["at"] for b in ctx["blocks"]],
+        ctx, colours=ctx["exact"], spans=[b["at"] for b in ctx["blocks"]], stand=[b["at"] for b in ctx["blocks"]],
         walls={f"p{k}": [dict(w, lab=(ctx["exact"]["parts"].get(k) or {}).get("wall")) for w in walls[f"p{p['from']}"]]
                for k, p in enumerate(form["parts"]) if walls.get(f"p{p['from']}")})
 
@@ -586,6 +618,26 @@ def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree"
     return cur, entry
 
 
+OPENINGS = ("windows", "doors", "garages")
+STRETCH = 0.05           # what outlined blocks lose for a changed width to height, per e-fold
+
+
+def stretched(scale: dict | None) -> float:
+    """What outlined blocks lose for the fit's `scale`: drawn on the photo, they have its width to height, and
+    blocks that only fit with another were outlined wrongly."""
+    scale = scale or {}
+    return STRETCH * abs(float(np.log(scale.get("width", 1.0) / scale.get("height", 1.0))))
+
+
+def shape_score(res: dict) -> float:
+    """A build's score with its windows and doors at half their weight: they are placed on whatever walls it
+    has, so they say less about its shape."""
+    from .score import WEIGHTS
+    s = {k: v[0] for k, v in res["scores"].items() if k in WEIGHTS}
+    w = {k: WEIGHTS[k] * (0.5 if k in OPENINGS else 1.0) for k in s}
+    return sum(w[k] * v for k, v in s.items()) / max(1e-9, sum(w.values()))
+
+
 def own_gain(edit: dict, before: dict, after: dict) -> float:
     """How much a correction gains on the measures it should move (`AFFECTS`; the shape's for the
     rest), weighted as the total weighs them."""
@@ -600,7 +652,7 @@ def own_gain(edit: dict, before: dict, after: dict) -> float:
 # the outlines tried without, together, and how much better the build must be without them
 DRAWN = {"gables": ("gable",), "porches": ("porch_roof", "post", "railing"), "walls": ("wall",),
          "details": ("shutter", "bay", "dormer", "chimney")}
-POOR = {"gables": 0.015, "porches": 0.025, "walls": 0.015, "details": 0.015}    # (the score hardly sees a porch)
+POOR = {"gables": 0.02, "porches": 0.035, "walls": 0.035, "details": 0.02}    # (the score hardly sees a porch)
 STANDING = 0.08          # the same for the porches and balconies outlined on their own (`porches`)
 
 # the heights and depths the fit tries, times the reading's
@@ -694,8 +746,9 @@ def without_poor(cur: dict, ctx: dict, log=print) -> dict:
         ctx["items"] = [i for i in items if i["kind"] not in kinds]
         if len(ctx["items"]) < len(items):
             res = evaluate(cur["state"], ctx)
-            if res["scores"] and res["measured"] > cur["measured"] + POOR[name]:
-                log(f"  outlined {name} left out: {res['measured'] - cur['measured']:+.3f} without them")
+            gain = shape_score(res) - shape_score(cur) if res["scores"] else 0.0
+            if gain > POOR[name]:
+                log(f"  outlined {name} left out: {gain:+.3f} without them")
                 ctx.setdefault("left_out", []).append(name)
                 cur = res
                 continue
@@ -743,9 +796,10 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str
         except (BlueprintError, ValueError, KeyError, TypeError, IndexError) as ex:
             log(f"  the outlined blocks cannot be built: {ex}")
         else:
-            log(f"  as read {cur['measured']:.3f}, as outlined {cur2['measured']:.3f}")
+            a, b = cur["measured"], cur2["measured"] - stretched(fitted2.get("scale"))
+            log(f"  as read {a:.3f}, as outlined {b:.3f}")
             more = len(start2["form"]["parts"]) > len(start["form"].get("parts") or [])
-            if cur2["measured"] >= cur["measured"] + (0.01 if more else 0.0):      # (more parts fit any outline better)
+            if b >= a + (0.01 if more else 0.0):      # (more parts fit any outline better)
                 cur, fitted, ctx, start, shape = cur2, fitted2, ctx2, start2, "outlined"
     first = evaluate(start, ctx)                       # through the same camera, to compare
     hist, no_effect, limits, invalid, kept = [], [], [], [], []
