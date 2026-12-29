@@ -25,6 +25,7 @@ without quotes, one block a line: a list of
 {"wall_2d": [x1, y1, x2, y2], "roof_2d": [x1, y1, x2, y2], "block": "main|wing|garage|tower|annex",
  "roof": "gable end to the camera|slope to the camera|hip|flat|pyramid|spire|cone|dome|gambrel|mansard|other", "storeys": <number>}"""
 ROLES = {"main": "main", "wing": "wing", "garage": "wing", "tower": "tower", "annex": "annex"}
+PITCHED = ("slope", "hip", "mansard", "pyramid", "spire", "cone")
 TOPS = ("pyramid", "spire", "cone", "dome", "flat")
 
 
@@ -95,9 +96,33 @@ def settle(text: str, mask) -> list:
     kept = [b for b in kept if not any(q is not b and _side_of(b, q, tall) for q in kept)]
     for b in kept:                                     # a tower that rises behind a roof stands on the ground too
         if b["block"] == "tower":
+            b["behind"] = next((q for q in kept if q["block"] != "tower" and q["wall"][0] - 0.02 < b["wall"][0] and b["wall"][2] < q["wall"][2] + 0.02
+                                and b["wall"][3] < q["wall"][3] - 0.2 * (q["wall"][3] - q["wall"][1])), None)
             b["wall"][3] = max(b["wall"][3], foot - 0.1 * tall)
+        wall, top = b["wall"], b["top"]
+        if top and _across(wall, top) > 0.8:           # its roof was outlined as wall too: the wall ends at the eave
+            gable = any(r in b["roof"] for r in ("gable end", "gambrel"))
+            # (a gable's eaves hang out past the wall and below where the slope meets it)
+            eave = top[1] + (top[3] - top[1]) * min(1.0, (wall[2] - wall[0]) / (top[2] - top[0])) if gable else top[3]
+            over = (eave - wall[1]) / (wall[3] - wall[1])
+            if 0.1 < over < 0.75 and gable or 0.1 < over < 0.6 and abs(top[1] - wall[1]) < 0.03 and any(r in b["roof"] for r in PITCHED):
+                wall[1] = eave
     kept.sort(key=lambda b: b["wall"][0] + b["wall"][2])
     return _apart(kept)
+
+
+def to_ground(blocks: list, porches: list, doors: list, foot: float) -> list:
+    """The blocks with their walls down to the ground where only what shows above a porch was outlined: `porches`
+    the boxes (fractions of the photo) of those that stand on the ground, `doors` the doors' (a porch's steps come
+    further down the photo than the wall behind them), `foot` the building's lowest row."""
+    for b in blocks:
+        x0, y0, x1, y1 = b["wall"]
+        for q in porches:
+            low = min(q[3], foot, *([max(near)] if (near := [d[3] for d in doors if q[0] < (d[0] + d[2]) / 2 < q[2]
+                                                              and q[1] < d[3]]) else []))
+            if min(x1, q[2]) - max(x0, q[0]) > 0.5 * (x1 - x0) and q[1] < y1 + 0.03 and y0 < q[1] and low - y1 > 0.2 * (y1 - y0):
+                b["wall"][3] = max(b["wall"][3], low)
+    return blocks
 
 
 def _side_of(b: dict, q: dict, tall: float) -> bool:
@@ -123,7 +148,14 @@ def _apart(blocks: list) -> list:
                 b["span"][0] = min(b["span"][1], a["span"][1])
             else:
                 a["span"][1] = max(a["span"][0], b["span"][0])
-    return [b for b in blocks if b["span"][1] - b["span"][0] > 0.02]
+    out = [b for b in blocks if b["span"][1] - b["span"][0] > 0.02]
+    for k, b in enumerate(out):                        # behind the end of a block: that one's front runs on before it
+        q = b.pop("behind", None)
+        n = next((n for n, o in enumerate(out) if o is q), None)
+        if n is not None and abs(n - k) == 1 and "whole" not in q:
+            b["within"] = n
+            q["whole"] = [min(q["span"][0], b["span"][0]), max(q["span"][1], b["span"][1])]
+    return out
 
 
 def _under(parts: list) -> list:
@@ -185,11 +217,14 @@ def outlined(form: dict, blocks: list, aspect: float) -> dict | None:
         p["part"] = roles[k]
         if float(p.get("depth_m") or 0) <= 0:
             p["depth_m"] = float(parts[src].get("width_m") or wide)
-        p.update(width_m=round(wide, 2), eave_m=round(high, 2), storeys=b["storeys"], share=round(100 * (spans[k][1] - spans[k][0]), 1))
+        p.update(width_m=round(wide, 2), eave_m=round(high, 2), storeys=b["storeys"], share=round(100 * wide / read_w, 1))
         if src in used:                                # the reading saw these two as one: one of them has its doors
             p["front"] = dict(p.get("front") or {}, door=False, garage_doors=0)
             p["side_garage_doors"] = 0
         used.add(src)
+        if b.get("within") is not None:
+            p["within"] = b["within"]
+            p["front"] = dict(p.get("front") or {}, door=False, garage_doors=0)
         _roof(p, b, unit, aspect)
         new.append(p)
     return dict(form, parts=new)

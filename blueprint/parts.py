@@ -237,12 +237,24 @@ def _wall_cells(cv: Canvas, m: dict):
                 yield p, c, sides, t, j
 
 
+def _rails(rows: list, storey_h: int) -> set:
+    """The rows of a timber frame's level beams: `rows`, and between two of them that are more than a storey
+    and a half apart, one a storey."""
+    out = set(rows)
+    for a, b in zip(rows, rows[1:]):
+        n = round((b - a) / storey_h) if b - a > 1.5 * storey_h else 1
+        out |= {a + round((b - a) * k / n) for k in range(1, n)}
+    return out
+
+
 def decor(cv: Canvas, m: dict, mats: dict) -> None:
     mid = m["id"]
     owner = ("wall", mid)
     rows = wall_rows(m)
     floors = set(m["floors"])
-    first = min((f for f in floors if f > 0), default=rows)
+    # a timber frame stands on the ground, or on a ground floor of another material
+    first = int((m.get("lower_wall") or {}).get("rows", 0))
+    rails = _rails(sorted({first, rows - 1, *(f for f in floors if first < f < rows)}), int(m["storey_h"]))
     for dec in m.get("decor", []):
         if dec == "cornice":                               # a ledge standing out round the top of the walls
             cells = footprint(m, rows - 1)
@@ -255,7 +267,7 @@ def decor(cv: Canvas, m: dict, mats: dict) -> None:
             corner = len(sides) >= 2
             length = wall_length(m, sides[0])
             if dec == "half_timber" and plain and j >= first:
-                if t % 3 == 0 or j in floors or j == rows - 1:
+                if t % 3 == 0 or j in rails:
                     cv.put(p, "full", mats["trim"], owner, label="trim")
             elif dec == "quoins" and corner and j >= 1:
                 cv.put(p, "full", mats["wall_base"] if mats["wall_base"] != mats["wall"] else mats["trim"], owner,

@@ -81,6 +81,30 @@ def _components(mask: np.ndarray) -> np.ndarray:
     return comp
 
 
+def slender(mask: np.ndarray) -> float:
+    """How many times as high as wide the building's pixels are, its spire and the low things beside its foot not
+    counted in the width; 0 where it runs out of the photo at a side (its width is not known then)."""
+    if not mask.any() or max(mask[:, :3].any(1).mean(), mask[:, -3:].any(1).mean()) > 0.05:
+        return 0.0
+    rows = mask[mask.any(1)]
+    wide = rows.shape[1] - rows[:, ::-1].argmax(1) - rows.argmax(1)
+    return float(len(rows) / np.percentile(wide, 85))
+
+
+def without_specks(building: np.ndarray) -> np.ndarray:
+    """Without the pieces under 3% of the biggest one (at a quarter of the resolution)."""
+    h, w = building.shape
+    s = max(1, int(round(max(h, w) / 256)))
+    small = building[::s, ::s]
+    if not small.any():
+        return building
+    comp = _components(small)
+    sizes = np.bincount(comp.ravel())
+    sizes[0] = 0
+    keep_small = np.isin(comp, np.flatnonzero(sizes >= 0.03 * sizes.max()))
+    return building & np.repeat(np.repeat(keep_small, s, 0), s, 1)[:h, :w]
+
+
 def main_building(lab: np.ndarray, box=None) -> dict:
     """The building's pixels in a label map: building classes inside the main building's box
     (0-1000 coordinates; the whole photo without one), its biggest pieces only; occluders
@@ -92,20 +116,17 @@ def main_building(lab: np.ndarray, box=None) -> dict:
     inbox[bx[1]:bx[3], bx[0]:bx[2]] = True
     building = np.isin(lab, BUILDING) & inbox
     occl = np.isin(lab, OCCLUDER) & inbox
-    # drop specks: pieces under 3% of the building (at a quarter of the resolution)
-    s = max(1, int(round(max(h, w) / 256)))
-    small = building[::s, ::s]
-    if small.any():
-        comp = _components(small)
-        sizes = np.bincount(comp.ravel())
-        sizes[0] = 0
-        keep = np.flatnonzero(sizes >= 0.03 * sizes.max())
-        keep_small = np.isin(comp, keep)
-        keep_full = np.repeat(np.repeat(keep_small, s, 0), s, 1)[:h, :w]
-        building &= keep_full
+    building = without_specks(building)
     out = {"mask": building, "occluders": occl, "box": list(bx), "share": float(building.mean())}
+    return dict(out, **framed(building, occl, box))
+
+
+def framed(building: np.ndarray, occl: np.ndarray, box=None) -> dict:
+    """The frame of the building's pixels ({"frame", "ok", "occluded", "visible"}, see `main_building`)."""
+    h, w = building.shape
+    bx = box_pixels(box, w, h, 0.02) if box is not None else (0, 0, w, h)
     if not building.any():
-        return dict(out, frame=list(bx), ok=False, occluded=0.0)
+        return dict(frame=list(bx), ok=False, occluded=0.0)
     ys, xs = np.nonzero(building)
     x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
     # where trees or cars fill the strip between the building's edge and the model's box
@@ -121,9 +142,133 @@ def main_building(lab: np.ndarray, box=None) -> dict:
     if y1 < rb[3] and occl[y1:rb[3], x0:x1].mean() >= 0.4:
         y1 = rb[3]
     area = max(1, (x1 - x0) * (y1 - y0))
-    return dict(out, frame=[x0, y0, x1, y1], ok=bool(out["share"] >= MIN_SHARE),
+    return dict(frame=[x0, y0, x1, y1], ok=bool(building.mean() >= MIN_SHARE),
                 occluded=float(occl[y0:y1, x0:x1].sum() / area),
                 visible=float(hidden[y0:y1, x0:x1].mean()))
+
+
+JUMP = 0.05                  # a step in the (log) distance between neighbouring pixels: another object begins
+BEHIND, BEFORE = 0.2, 0.5    # (log) distances past the building's walls, or short of them, that are not the building
+FAR = 0.7                    # and past them, that is no part of it whatever it looks like; blocks this far apart are two buildings
+
+
+def by_distance(mask: np.ndarray, building: np.ndarray, dist: np.ndarray, valid: np.ndarray, blocks: list,
+                parts: int = 0) -> tuple:
+    """The building's pixels put right by how far away everything is (`dist`, at any size, where `valid`): what
+    stands beside its outlined blocks and clearly behind them (a neighbour, a hazy city, sky taken for a
+    building) or far in front of them is taken out, and a block outlined mostly beside the cut-out is added
+    (`building`: the pixels of any building). A wall that recedes has no jump in it, and stays whole; so does what
+    rises over the building's own roof (a tower, a chimney), what it encloses (a porch's back wall), and a big
+    piece where the reading has more `parts` than are outlined (a wing set back). Blocks with a wide gap between
+    them are two buildings, one behind the other: the bigger in the photo is kept. (the pixels, the numbers of the
+    blocks that are not the building's, the pixels of what stands before it)."""
+    from PIL import Image
+    h, w = dist.shape
+    small = lambda m: np.array(Image.fromarray(m.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127       # noqa: E731
+    m, b = small(mask), small(building)
+    z = np.log(np.maximum(dist, 1e-3))
+    step = np.zeros((h, w), bool)
+    dy, dx = np.abs(np.diff(z, axis=0)) > JUMP, np.abs(np.diff(z, axis=1)) > JUMP
+    step[:-1] |= dy
+    step[:, :-1] |= dx
+    solid = valid & ~step
+    walls, added = [], np.zeros((h, w), bool)
+    gone = _other_building(z, b & valid, blocks)
+    theirs = np.zeros((h, w), bool)
+    for n in gone:
+        x0, y0, x1, y1 = (int(v * k) for v, k in zip(blocks[n]["wall"], (w, h, w, h)))
+        theirs[y0:y1, x0:x1] = True
+    for n, q in enumerate(blocks):
+        if n in gone:
+            continue
+        x0, y0, x1, y1 = (int(v * k) for v, k in zip(q["wall"], (w, h, w, h)))
+        inner = np.zeros((h, w), bool)
+        inner[y0:y1, x0 + (x1 - x0) // 4:max(x0 + 1, x1 - (x1 - x0) // 4)] = True
+        inner &= ~theirs
+        here = inner & solid
+        if (here & m).sum() < 0.4 * max(1, (here & b).sum()):      # mostly beside the cut-out: its own distance
+            here &= b & ~m
+            if here.sum() < 50:
+                continue
+            at = float(np.median(z[here]))
+            top = q["top"] or q["wall"]
+            box = np.zeros((h, w), bool)
+            box[int(min(top[1], q["wall"][1]) * h):y1, max(0, x0 - w // 50):x1 + w // 50] = True
+            near = box & ~m & valid & (np.abs(z - at) < BEHIND)
+            part = near & b                            # with what is mirrored in its glass (sky, trees)
+            added |= part | near & np.maximum.accumulate(part, 1) & np.maximum.accumulate(part[:, ::-1], 1)[:, ::-1]
+            walls.append((at, inner))
+        elif (here & m).sum() >= 50:
+            walls.append((float(np.median(z[here & m])), inner))
+    if not walls:
+        return mask, [], np.zeros_like(mask)
+    comp = _components(m & solid)
+    state = np.zeros((h, w), np.int8)                  # 1 the building's, 2 not
+    for k in range(1, int(comp.max()) + 1):
+        at = comp == k
+        if not at.any():
+            continue
+        d = float(np.median(z[at]))
+        off = all(d - a > BEHIND for a, _ in walls) or all(a - d > BEFORE for a, _ in walls)
+        state[at] = 2 if off and not any((at & i).sum() > 0.4 * i.sum() for _, i in walls) else 1
+    for _ in range(12):                                # the pixels between two objects go with the nearest
+        todo = m & (state == 0)
+        if not todo.any():
+            break
+        p = np.pad(state, 1)
+        near = np.stack([p[:-2, 1:-1], p[2:, 1:-1], p[1:-1, :-2], p[1:-1, 2:]])
+        state[todo & (near == 2).any(0)] = 2
+        state[todo & (near == 1).any(0)] = 1
+    kept = m & (state != 2)
+    p = np.pad(kept, 1)
+    left, right = np.maximum.accumulate(kept, 1), np.maximum.accumulate(kept[:, ::-1], 1)[:, ::-1]
+    walls_at = [a for a, _ in walls]
+    apart = _components(m & (state == 2))
+    for k in range(1, int(apart.max()) + 1):
+        at = apart == k
+        if not at.any():
+            continue
+        known = z[at & valid]
+        past = float(np.median(known)) - max(walls_at) if len(known) else 0.0
+        on_it, beside = (at & p[2:, 1:-1]).sum(), (at & p[1:-1, :-2]).sum() + (at & p[1:-1, 2:]).sum()
+        if (at & left & right).mean() > 0.5 * at.mean() or past < FAR and (
+                on_it > 0.6 * beside or parts > len(blocks) and not gone and at.sum() > 0.12 * m.sum()):
+            state[at] = 1
+    full = lambda a: np.array(Image.fromarray(a.astype(np.uint8) * 255).resize(mask.shape[::-1], Image.NEAREST)) > 127     # noqa: E731
+    out = state == 2
+    before = out & valid & (z < min(walls_at) - BEHIND)
+    for _ in range(2):                                 # and the rim the two outlines leave between them
+        p = np.pad(out, 1)
+        out = out | (p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]) & ~(solid & kept)
+    new = (mask & ~full(out)) | full(added)
+    return without_specks(new) if out.any() or added.any() else mask, gone, full(before) & mask
+
+
+def _other_building(z: np.ndarray, known: np.ndarray, blocks: list) -> list:
+    """The numbers of the blocks that belong to another building than most of what is outlined does: where the
+    blocks stand in two groups, one more than twice as far away as the other. `z`: (log) distances, where `known`."""
+    h, w = z.shape
+    cut = [tuple(slice(int(q["wall"][a] * n), max(int(q["wall"][a] * n) + 1, int(q["wall"][a + 2] * n))) for a, n in ((1, h), (0, w)))
+           for q in blocks]
+    at = []
+    for k, c in enumerate(cut):
+        own = known.copy()
+        for j, o in enumerate(cut):
+            if j != k:
+                own[o] = False
+        v = z[c][own[c]] if own[c].sum() >= 100 else z[c][known[c]]
+        if len(v) >= 50:
+            at.append((*np.percentile(v, [15, 85]), len(v), k))
+    groups, hi = [], None
+    for lo, up, n, k in sorted(at):
+        if hi is None or lo - hi > FAR:
+            groups.append([])
+        groups[-1].append((n, k))
+        hi = up if hi is None else max(hi, up)
+    if len(groups) < 2:
+        return []
+    kept = max(groups, key=lambda g: sum(n for n, _ in g))
+    return sorted(k for g in groups if g is not kept for _, k in g)
 
 
 # --- colours ---------------------------------------------------------------------------------

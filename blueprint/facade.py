@@ -98,6 +98,26 @@ def kind_of(o: dict, garages: bool = True) -> str:
     return "window"
 
 
+def once(boxes: list, size) -> list:
+    """The boxes without the ones given twice: a door boxed as a garage door too is one or the other by its shape, a
+    window and a door the door. `size`: the photo's, in pixels."""
+    out = []
+    for o in boxes or []:
+        a = o["box"]
+        for k, q in enumerate(out):
+            b = q["box"]
+            both = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+            if both > 0.8 * ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - both):
+                kinds = {o["label"], q["label"]}
+                wide = (a[2] - a[0]) * size[0] >= GARAGE_RATIO * (a[3] - a[1]) * size[1]
+                label = ("garage_door" if wide else "door") if {"garage_door", "door"} <= kinds else "door" if "door" in kinds else q["label"]
+                out[k] = dict(q, label=label)
+                break
+        else:
+            out.append(o)
+    return out
+
+
 def _locate(o: dict, bp: dict, b: dict, e: dict):
     """(mass, side, t, width) of one of the photo's openings on the build: across the front on
     the mass there (of those it is not above, the one whose front is at its depth; one just
@@ -442,8 +462,13 @@ def place_openings(bp: dict, boxes: list, cam: dict, side_seen: str | None = Non
     index = {m["id"]: k for k, m in enumerate(bp["masses"])}
     land, move, new, lost = lander(bp, b, cam), aligned(bp, b, cam, spans), [], []
     spots, stand = [land(move(o["box"], False)) for o in boxes], {}
-    up, top_at = {}, lambda at: (_column(b, index[at["mass"]["id"]], at["mass"], at["side"], (at["t0"] + at["t1"]) / 2)[1]      # noqa: E731
-                                 - at["mass"]["y"])
+    up = {}
+
+    def top_at(at):
+        m = at["mass"]
+        if m["roof"]["type"] in ("spire", "cone", "pyramid", "hip"):         # no wall goes on up under it, as in a gable
+            return wall_rows(m)
+        return _column(b, index[m["id"]], m, at["side"], (at["t0"] + at["t1"]) / 2)[1] - m["y"]
     for mid in dict.fromkeys(at["mass"]["id"] for at in spots if at):
         lead = []
         for side in ("south", "east", "west"):

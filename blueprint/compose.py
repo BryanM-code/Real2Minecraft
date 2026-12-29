@@ -28,7 +28,7 @@ import copy
 import math
 
 from .materials import BASES, DOMES, DOORS, SHUTTERS, ROOFS, TRIMS, WALLS, block_lab, match, word_lab
-from .spec import PITCHES, material_index, shape_ok
+from .spec import PITCHES, material_index, shape_ok, wall_rows
 from .styles import KINDS, STYLES
 
 KIND_ALIASES = {"bank": "office", "museum": "library_museum", "library": "library_museum", "temple": "mosque_temple",
@@ -71,8 +71,11 @@ DOME_KINDS = ("government", "church", "mosque_temple", "palace", "library_museum
 # styles whose columned front is a portico where it was read as a porch as well
 PORTICO_STYLES = ("neoclassical", "beaux_arts", "colonial", "renaissance", "baroque")
 # styles whose jettied floors step out on every side (elsewhere a jetty is a street front's)
+PLANS = {"round": "round", "octagonal": "octagon", "octagon": "octagon", "wedge": "wedge"}      # a part's shape -> its mass's
 MODERN_STYLES = ("modern", "brutalist", "international", "futuristic")
 BIG = 150                    # blocks: the longest side of a build at the adaptive scale
+SLENDER = 1.5                # times as high as wide: from here a cut-out's own proportions are the least a building has
+TALL = 256                   # blocks: what a world has above the ground it is usually built on
 # kinds a photo shows end-on (their long side runs away from the camera)
 END_ON = ("church", "barn", "lighthouse", "windmill", "tower", "mosque_temple")
 # kinds with a podium and a crown
@@ -254,7 +257,35 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
             site: bool = False, adjust: dict | None = None, colours: dict | None = None) -> dict:
     """A blueprint-1 dict for the building the form describes (see the module docstring);
     `colours` are the photo's own (`segment.part_colours`: {"wall", "roof", "parts": {part number:
-    {"wall", "roof"}}} in L*a*b*)."""
+    {"wall", "roof"}}} in L*a*b*). A building that would stand higher than TALL is built with fewer
+    storeys, its proportions kept: a storey needs 4 blocks, whatever the scale."""
+    most = 80
+    for _ in range(4):
+        bp = _compose(form, style, kind, measure, blocks_per_m, site, adjust, colours, most)
+        high = _height(bp)
+        n = min(most, max(_int(p.get("storeys"), 1, 1, 120) for p in _parts(form if isinstance(form, dict) else {})))
+        if high <= TALL or n <= 1:
+            break
+        most = max(1, min(n - 1, int(n * TALL / high)))
+    return bp
+
+
+def _height(bp: dict) -> int:
+    """About how many blocks high a blueprint's build is, worked out without building it: its walls, its roofs
+    and what stands on them."""
+    high = 0
+    for m in bp["masses"]:
+        r, half = m["roof"], min(m["w"], m["d"]) / 2.0 + 1
+        pitch = {"spire": 3.0, "cone": 2.0}.get(r["type"], 1.0) if not r.get("keep_pitch") else 1.0
+        rise = 1 if r["type"] == "flat" else half * max(pitch, float(r.get("pitch", 1.0)))
+        high = max(high, m["y"] + wall_rows(m) + round(rise) + 1)
+    return max([high] + [max(int(f.get("top") or 0), int(f.get("y") or 0) + 2 * int(f.get("r") or 0))
+                         for f in bp["features"] if f["kind"] in ("stack", "chimney", "dome")])
+
+
+def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float | None, site: bool, adjust: dict | None,
+             colours: dict | None, most: int) -> dict:
+    """`compose` with no part of more than `most` storeys: a taller building has them all in proportion."""
     form = form if isinstance(form, dict) else {}
     adjust = adjust if isinstance(adjust, dict) else {}
     style, kind = style_of(style), kind_of(kind)
@@ -290,6 +321,12 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         r_dw = md / mw
         if r_dw >= 0.3:
             depth_m = min(3.0, r_dw) * width_m
+    # seen from the ground or at a corner a building looks lower for its width than it is, never higher: one whose
+    # cut-out is much taller than wide is at least that tall for its width
+    slender = _f(m.get("slender")) if not row else 0.0
+    slender = slender if slender >= SLENDER else 0.0
+    height_m = max(height_m, slender * width_m)
+    ratio = height_m / width_m
     height_used = False
     main_roof = str(parts[main_i].get("roof", "gable"))
     if height_m:
@@ -300,11 +337,14 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         # else the photo cannot give the height (a view up a tower); a pagoda's storeys are tall
         if 2.4 <= implied <= (14.0 if main_roof == "pagoda" else 8.5):
             storey_m, height_used = implied, True
-    top_storeys = min(top_storeys, 80)
+    fewer = min(1.0, most / top_storeys)
+    if fewer < 1.0:                                    # as high in metres, in fewer and taller storeys
+        storeys = [max(1, round(n * fewer)) for n in storeys]
+        top_storeys, storey_m = max(storeys), storey_m * top_storeys / max(storeys)
     total_h_m = storey_m * top_storeys
     roofy = main_roof not in ("flat", "dome", "not_visible")
     aspect = _f(m.get("mask_aspect"))
-    if not height_used and aspect > 0 and kind != "skyscraper" and not row:
+    if not height_used and aspect > 0 and kind != "skyscraper" and not row and not slender:
         # MapAnything gave no usable size: the cut-out's height / width does, within a factor of two of
         # the parts' own metres where the form has them (a cut-out of a mall's entrance only, a dome
         # making a capitol's tall, a storey too few: a 23 m house came out 6 m wide, a 49 m mall 7 m)
@@ -312,7 +352,11 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         width_m = max(kd_w[0] * 0.5, min(kd_w[1] * 2.0, full / aspect))
         if read_w > 0:
             width_m = max(typical / 2, min(typical * 2, width_m))
-    if kind == "skyscraper":
+    if slender and not height_used:                    # its storeys' height, and the photo's proportions
+        full = total_h_m * (1.25 if roofy else 1.05)
+        grown = max(1 / 2.5, min(2.5, full / ratio / width_m))
+        width_m, depth_m = width_m * grown, (depth_m or 0.0) * grown       # (measured at one scale)
+    elif kind == "skyscraper":
         width_m = max(width_m, total_h_m / 6.0)        # towers are seldom slimmer than 6 : 1
     if row:
         depth_m = max(6.0, min(14.0, UNIT_M * 1.6))   # a row is as deep as one of its houses
@@ -375,7 +419,9 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         the main block's (measured, or typical for the kind) and 0.8 of it for the others."""
         p = parts[i]
         role = _choice(p.get("part"), ("main", "wing", "tower", "annex"), "wing")
-        shape = {"round": "round", "octagonal": "octagon", "octagon": "octagon"}.get(str(p.get("shape")).lower(), "box")
+        shape = PLANS.get(str(p.get("shape")).lower(), "box")
+        if shape == "wedge":                           # as long as read, but always longer than wide
+            return round(w * max(1.3, min(2.5, _f(p.get("depth_m")) / max(1.0, _f(p.get("width_m"), 1.0)))))
         if role == "tower" or shape != "box":
             return w
         dm, wm = _f(p.get("depth_m")), _f(p.get("width_m"))
@@ -387,7 +433,9 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     main_depth = max(5, round(depth_of(main_i, width_of(main_i)) * padj(main_i, "depth", 1.0)))
     for i, p in enumerate(parts):
         role = _choice(p.get("part"), ("main", "wing", "tower", "annex"), "wing")
-        shape = {"round": "round", "octagonal": "octagon", "octagon": "octagon"}.get(str(p.get("shape")).lower(), "box")
+        shape = PLANS.get(str(p.get("shape")).lower(), "box")
+        if shape == "wedge" and row:
+            shape = "box"
         w = width_of(i)
         d = main_depth if i == main_i else max(5, round(depth_of(i, w) * padj(i, "depth", 1.0)))
         front_g, side_g = 0, 0
@@ -494,6 +542,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
             pitch = {"low": 0.25 if 0 <= deg < 18 else 0.5, "medium": 0.75, "steep": steep}[pitch_seen]
         top_seen = seen.get("tower_top") if "tower_top" in ROOF_TRUST else None
         lantern_top = False
+        if kind in TALL_KINDS and (top_seen == "lantern" or top_seen == "spire" and form.get("crown") == "antenna" and p.get("roof") == "flat"):
+            top_seen = "flat"                              # a glass screen round a tall building's roof, or its mast
         if role == "tower" and top_seen in TOWER_TOPS:
             roof_kind = TOWER_TOPS[top_seen]
             if roof_kind == "cone" and shape == "box":
@@ -503,6 +553,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
             profile = "onion" if top_seen == "onion" else profile
         if _f(pitches.get(str(i))) in PITCHES:
             pitch = _f(pitches[str(i)])
+        if shape == "wedge":
+            roof_kind = "flat"
         eave = EAVES.get(str(form.get("eaves") or "normal").lower(), 1)
         gablet = max(1, round((d if ridge == "x" else w) / 2 * 0.4)) if gabled and roof_kind in ("hip", "pagoda") else 0
         # a low round roof (an apse's, a rotunda's, a gazebo's) keeps its own slope; a turret's cone is steep
@@ -548,6 +600,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
             plinth = {"south": front_r, "north": front_r, "east": front_r, "west": front_r, end: end_r}
         mass = {"id": mid, "x": x, "z": z, "w": w, "d": d, "y": y0, "walls": walls, "shape": shape,
                 "storey_h": sh_i, "floors": floors, "plinth": plinth, "decor": decor, "roof": roof}
+        if shape == "wedge":
+            mass["prow"] = max(3, round(0.15 * w)) | 1
         if own_base:
             mass["materials"] = {"wall_base": BASES[base_p]}
         if _wall_material(form if not isinstance(p.get("wall"), dict) else p) not in CORNER_BOARDS:
@@ -570,6 +624,13 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         rows.append({"i": i, "p": p, "role": role, "below": below, "storeys": storeys[i], "garages": (front_g, side_g),
                      "cross_at": seen.get("cross_at") if front_seen == "both" else None})
         x += w - 1 if row else w
+    # --- a tower behind the end of the next part: that part's front runs on before it ---------------
+    for r, mass in zip(rows, list(masses)):
+        host = masses[r["p"]["within"]] if isinstance(r["p"].get("within"), int) and 0 <= r["p"]["within"] < len(rows) else None
+        if host is None or row or host is mass or host["x"] + host["w"] != mass["x"] and mass["x"] + mass["w"] != host["x"]:
+            continue
+        host["x"], host["w"] = min(host["x"], mass["x"]), host["w"] + mass["w"]
+        mass["z"] = host["z"] + host["d"] - max(2, mass["d"] // 2) - mass["d"]
     # --- cross gables: a gable rising from a part's eave over part of its front --------------------
     for r, mass in zip(rows, list(masses)):
         if r["cross_at"] and mass["roof"]["type"] in ("gable", "hip") and mass["roof"].get("ridge") == "x":
@@ -593,7 +654,9 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     if pagoda:                                         # tiers as tall as the storeys, past the 8-row cap
         tier_masses = _pagoda(masses, main_i, top_storeys, max(4, round(storey_m * bpm * 0.7)), features, mats0)
     # --- podium: a tall building's wider base ----------------------------------------------------
-    pod = form.get("podium") if isinstance(form.get("podium"), dict) else {}
+    profile = form.get("profile") if isinstance(form.get("profile"), dict) and not pagoda and not row else {}
+    wedge = masses[main_i].get("shape") == "wedge"
+    pod = form.get("podium") if isinstance(form.get("podium"), dict) and not profile and not wedge else {}
     n_pod = _int(pod.get("storeys"), 0, 0, 12) if kind in TALL_KINDS and not pagoda else 0
     if 0 < n_pod < storeys[main_i] and not row:
         _podium(masses, main_i, rows[main_i], n_pod, storey_h, openings)
@@ -603,27 +666,36 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         tiers = [max(1, top_storeys // max(len(tiers), 1))] * len(tiers)
     if pagoda:                                         # a pagoda's tiers are its own (`_pagoda`)
         tiers = []
+    shown = [t for t in profile.get("tiers") or []]        # as its outline on the photo shows them (`grid.profile`)
+    if profile:
+        tiers = [t[0] for t in shown]
+    if wedge:                                          # its floors are all one shape
+        tiers = []
     if len(tiers) >= 2:
         base = masses[main_i]
         total_tiers = sum(_int(t, 1, 1, 120) for t in tiers)
         scale_t = base["walls"] / max(total_tiers, 1)
-        y, inset = base["y"], 0
+        y, inset, top, flat = base["y"], 0, base["roof"], {"type": "flat", "overhang": 0, "parapet": 1}
         base["walls"] = max(storey_h, round(_int(tiers[0], 1, 1, 120) * scale_t))
+        base["floors"] = [f for f in base["floors"] if f < base["walls"]] or [0]       # the tiers have the rest
         y += base["walls"]
         for k, t in enumerate(tiers[1:], 1):
-            inset += max(1, round(min(base["w"], base["d"]) * 0.12))
+            inset = max(inset + 1, round(min(base["w"], base["d"]) * (1 - shown[k][1]) / 2)) if shown else \
+                inset + max(1, round(min(base["w"], base["d"]) * 0.12))
             if base["w"] - 2 * inset < 5 or base["d"] - 2 * inset < 5:
                 break
             tw = max(storey_h, round(_int(t, 1, 1, 120) * scale_t))
             tier = {"id": f"tier{k}", "x": base["x"] + inset, "z": base["z"] + inset, "w": base["w"] - 2 * inset,
                     "d": base["d"] - 2 * inset, "y": y, "walls": tw, "storey_h": storey_h,
-                    "floors": list(range(0, tw, storey_h)), "decor": list(base["decor"]), "roof": dict(base["roof"])}
+                    "floors": list(range(0, tw, storey_h)), "decor": list(base["decor"]), "roof": top}
+            (tier_masses or [base])[-1]["roof"] = dict(flat)     # the building's roof is on the last one
             masses.append(tier)
             tier_masses.append(tier)
-            base["roof"] = {"type": "flat", "overhang": 0, "parapet": 1}
             y += tw
     crown = str(form.get("crown") or "").lower()
-    if crown and not pagoda:
+    if profile.get("crown"):
+        _point(masses, tier_masses[-1] if tier_masses else masses[main_i], masses[main_i], profile["crown"], storey_h, mats0)
+    elif crown and not pagoda:
         _crown(masses, tier_masses[-1] if tier_masses else masses[main_i], crown, storey_h, features)
     # --- towers, minarets, silos the form lists beyond its parts ---------------------------
     main = masses[main_i]
@@ -639,7 +711,11 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
         elif form.get("cupola") and kind in CUPOLA_KINDS:
             extra = 0
             conflicts.append("a tower in the middle and a cupola asked: one thing on the roof, the cupola kept")
-    if form.get("spire") and not have and not extra:
+    crowned = kind in TALL_KINDS and crown in ("spire", "antenna", "stepped", "pyramid", "dome")
+    if crowned and extra == 1 and (str(towers.get("roof")).lower() == "spire" or str(towers.get("where")).lower() == "centre"):
+        extra = 0                                      # what the crown is, read again as a tower
+        conflicts.append("a tower on a crowned building asked: its crown is it")
+    if form.get("spire") and not have and not extra and not crowned:
         extra = 1
         towers = dict(towers, where=towers.get("where") or "front", roof="spire")
     tw = max(3, round(min(main["w"], main["d"]) * 0.28))
@@ -694,19 +770,32 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     # --- openings on each part -----------------------------------------------------------------
     full_h = max(2, storey_h - 3)
     door_done = False
-    for r, mass in zip(rows, masses):
+    # (a counted tower's tiers have the same windows as its foot, as many as their width takes)
+    upper, own = [], rows[main_i]["p"]
+    for t in tier_masses if profile else []:
+        n = max(1, round(_int(own.get("windows_across"), 2, 0, 80) * t["w"] / max(1, masses[main_i]["w"])))
+        upper.append((dict(rows[main_i], below=0, storeys=max(1, t["walls"] // storey_h), p=dict(own, front={}, windows_across=n)), t))
+    for r, mass in [*zip(rows, masses), *upper]:
         # no taller for its width than the photo's: a tall storey's windows are not all tall windows
         tall = WINDOW_TALL.get(r["p"].get("window_height"), WINDOW_TALL["normal"])
         win_h = max(1, min(full_h, round(tall * (2 if mass["w"] < 9 else 3))))
         up = (full_h - win_h) // 2                         # in the middle of its storey
         p, mid, w = r["p"], mass["id"], mass["w"]
+        if mass.get("shape") == "wedge":
+            _wedge_windows(mass, storey_h, win_h, up, openings)
+            continue
         front = p.get("front") if isinstance(p.get("front"), dict) else {}
         n_top = _int(p.get("windows_across"), 2, 0, 40)
+        counted = bool(p.get("counted"))
+        if counted:                                        # a window and the pier beside it take two blocks
+            n_top = max(1, min(n_top, (w - 1) // 2))
         style_w = _choice(p.get("window_style"), ("rect", "arched", "lancet", "ribbon", "curtain"),
                           st["windows"][0] if st["windows"] else "rect")
         if style_w == "curtain":
             continue                                       # the curtain wall decor is the window
         win_w = 2 if w < 9 else 3
+        if counted and style_w != "ribbon":
+            win_w = max(1, min(win_w, round(0.6 * w / n_top)))
         if style_w == "ribbon":
             win_w = max(3, w - 4)
         n = 1 if style_w == "ribbon" else n_top
@@ -789,7 +878,8 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
                 row_y = r["below"] + k * storey_h + (2 if storey_h >= 6 else 1) + up
                 if row_y + win_h > mass["walls"]:
                     break
-                for u in _positions(max(1, length // 6), win_w, length):
+                for u in _positions(max(1, min(round(n_top * length / w), (length - 1) // 2) if counted and style_w != "ribbon"
+                                        else length // 6), win_w, length):
                     openings.append({"mass": mid, "side": side, "kind": "window", "u": u, "y": row_y, "w": win_w,
                                      "h": win_h, "style": style_w if style_w in ("arched", "lancet") else "rect"})
     # --- the form's features -------------------------------------------------------------------------
@@ -1068,11 +1158,18 @@ def _structures(form: dict, kind: str, rows: list, masses: list, main: dict, mai
     if form.get("belfry"):
         _belfry(top_m if top_m is not main or kind in ("tower", "church", "temple") else None, openings, features,
                 storey_h, conflicts)
-    if form.get("tapered"):
+    profile = form.get("profile") if isinstance(form.get("profile"), dict) else {}
+    if profile.get("taper") or form.get("tapered") and not profile:
         tall = top_m if top_m["walls"] >= 2 * min(top_m["w"], top_m["d"]) else None
-        inset = min(round(min(tall["w"], tall["d"]) * 0.18), (min(tall["w"], tall["d"]) - 5) // 2) if tall else 0
+        lean = (1 - profile["taper"]) / 2 if profile.get("taper") else 0.18
+        inset = min(round(min(tall["w"], tall["d"]) * lean), (min(tall["w"], tall["d"]) - 5) // 2) if tall else 0
         if inset > 0 and tall.get("shape", "box") != "bowed" and not tall.get("open"):
             tall.update(taper=inset, corner_trim=False)
+            for mm in masses:                          # what crowns it stands on its narrower top
+                if mm["id"] in ("crown", "spire") and mm["y"] > tall["y"]:
+                    for at, long in (("x", "w"), ("z", "d")):
+                        n = max(3, min(mm[long], tall[long] - 2 * inset - (0 if mm["id"] == "crown" else 4)))
+                        mm[at], mm[long] = mm[at] + (mm[long] - n) // 2, n
         else:
             conflicts.append("walls leaning in asked: no part is tall and wide enough to narrow")
     if form.get("sign") and kind in SIGN_KINDS and main_row["storeys"] >= 1:
@@ -1192,6 +1289,13 @@ LOWER_WALL_STEP = 7.0
 WINDOW_TALL = {"low": 0.7, "normal": 1.7, "tall": 3.0}
 
 
+def _lab(rgb) -> tuple:
+    import numpy as np
+
+    from .segment import lab_colours
+    return tuple(float(v) for v in lab_colours(np.array(rgb, float)))
+
+
 def _own_materials(mass: dict, p: dict, mats: dict, seen: dict, floors: list, exact: bool = False) -> None:
     """A part's own walls and roof where its reading says they are not the building's: its wall
     ("wall"), a different ground floor ("lower_wall", up to the first floor) and its roof's
@@ -1214,6 +1318,10 @@ def _own_materials(mass: dict, p: dict, mats: dict, seen: dict, floors: list, ex
             own["roof_edge"] = own["roof"]
     if p.get("roof_colour") or seen.get("roof"):           # a tower's own dome or lantern cap
         own["dome"] = match(DOMES, p.get("roof_colour"), seen.get("roof"), mats["dome"])
+    if p.get("glass"):                                     # the photo's own colour of its panes (`grid.count`)
+        own["window"] = match(WALLS["glass"], None, _lab(p["glass"]))
+        if "glass" in own.get("wall", mats["wall"]):
+            own["wall"] = own["window"]
     own = {k: v for k, v in own.items() if v != mats.get(k)}
     if own:
         mass["materials"] = dict(mass.get("materials") or {}, **own)
@@ -1307,6 +1415,38 @@ def _podium(masses: list, main_i: int, row: dict, n_pod: int, storey_h: int, ope
                              "h": win_h})
 
 
+def _wedge_windows(mass: dict, storey_h: int, win_h: int, up: int, openings: list) -> None:
+    """A wedge's windows: along both its long walls, and one over the door at its narrow end."""
+    d, prow = mass["d"], mass["prow"]
+    ww = max(1, prow - 2)
+    openings.append({"mass": mass["id"], "side": "south", "kind": "door", "u": mass["w"] // 2, "y": 1, "w": 1})
+    for k in range(max(1, mass["walls"] // storey_h)):
+        y = k * storey_h + (2 if storey_h >= 6 else 1) + up
+        if y + win_h > mass["walls"]:
+            break
+        if k:
+            openings.append({"mass": mass["id"], "side": "south", "kind": "window", "u": (mass["w"] - ww) // 2, "y": y, "w": ww, "h": win_h})
+        for side in ("west", "east"):
+            for u in _positions(max(1, d // 4), 2, d):
+                openings.append({"mass": mass["id"], "side": side, "kind": "window", "u": u, "y": y, "w": 2, "h": win_h})
+
+
+def _point(masses: list, top: dict, base: dict, crown: dict, storey_h: int, mats: dict) -> None:
+    """The point a tower ends in, as high and as wide at its foot as its outline shows (`grid.profile`): walls that
+    lean in, under a spire."""
+    top["roof"] = {"type": "flat", "overhang": 0, "parapet": 1}
+    w = max(3, min(min(top["w"], top["d"]) - 2, round(min(base["w"], base["d"]) * crown["wide"]))) | 1
+    high = max(4, crown["storeys"] * storey_h)
+    lean = max(0, (w - 3) // 2)
+    tip = 6 if w - 2 * lean == 3 else round(1.5 * (w - 2 * lean))
+    spire = {"id": "spire", "x": top["x"] + (top["w"] - w) // 2, "z": top["z"] + (top["d"] - w) // 2, "w": w, "d": w,
+             "y": top["y"] + top["walls"] + 1, "walls": max(2, high - tip), "floors": [0], "corner_trim": False,
+             "materials": {"wall": mats["roof"]}, "roof": {"type": "spire", "overhang": 0}}
+    if lean:
+        spire["taper"] = lean
+    masses.append(spire)
+
+
 def _crown(masses: list, top: dict, crown: str, storey_h: int, features: list) -> None:
     """How a tall building ends, on its top mass: flat with a plant room, stepped, a spire
     on a stepped top, a pyramid, a dome, an antenna, or pinnacles on the corners."""
@@ -1331,7 +1471,8 @@ def _crown(masses: list, top: dict, crown: str, storey_h: int, features: list) -
                            "roof": {"type": "spire", "overhang": 0}})
     elif crown == "spire":                             # too slim to step: a spire on the top itself
         top["roof"] = {"type": "spire", "overhang": 0}
-    if crown == "antenna":
+    if crown == "antenna":                             # on the highest of its parts
+        top = max((m for m in masses if m["roof"]["type"] == "flat"), key=lambda m: m["y"] + m["walls"], default=top)
         cx, cz = top["x"] + top["w"] // 2, top["z"] + top["d"] // 2
         features.append({"kind": "stack", "x": cx, "z": cz, "r": 0, "y": top["y"] + top["walls"],
                          "top": top["y"] + top["walls"] + max(8, top["walls"] // 4)})

@@ -1161,6 +1161,267 @@ class Arbiter(unittest.TestCase):
         self.assertEqual((now["read"], now["blocks"]), (read, blocks))
 
 
+class TimberFrame(unittest.TestCase):
+    def beams(self, **mass):
+        bp = house()
+        bp["masses"][0].update(decor=["half_timber"], **mass)
+        bp["materials"] = {"wall": "white_terracotta", "trim": "dark_oak_planks"}
+        b = build(bp)
+        return lambda x, y, z=6: cell(b, x, y, z)[1] == "dark_oak_planks"
+
+    def test_a_house_of_one_storey_has_its_beams(self):
+        at = self.beams()
+        self.assertTrue(all(at(x, y) for x in (0, 3, 6) for y in range(5)))              # posts
+        self.assertTrue(all(at(x, y) for x in range(9) for y in (0, 4)))                 # sill and head beam
+        self.assertFalse(any(at(x, y) for x in (1, 2, 4, 5) for y in (1, 2, 3)))
+
+    def test_a_ground_floor_of_another_material_has_none(self):
+        at = self.beams(storeys=2, lower_wall={"rows": 5, "block": "bricks"})
+        self.assertFalse(any(at(x, y) for x in range(9) for y in range(5)))
+        self.assertTrue(all(at(x, y) for x in (0, 3, 6) for y in range(5, 10)))
+
+    def test_the_posts_go_on_up_the_gables(self):
+        at = self.beams()
+        self.assertTrue(at(8, 6, 3))
+        self.assertFalse(at(8, 6, 2))
+
+    def test_a_high_wall_has_a_beam_a_storey(self):
+        from blueprint.parts import _rails
+        self.assertEqual(sorted(_rails([0, 17], 6)), [0, 6, 11, 17])
+        self.assertEqual(sorted(_rails([0, 5, 9], 5)), [0, 5, 9])
+
+
+class NotThere(unittest.TestCase):
+    """Parts of the form the photo's building does not have: only where the check and the outlines agree."""
+    form = {"parts": [{"part": "main", "share": 40, "storeys": 25}, {"part": "tower", "share": 20, "storeys": 45},
+                      {"part": "wing", "share": 40, "storeys": 25}]}
+
+    def gone(self, said, blocks, form=None):
+        from blueprint.refine import absent
+        return absent({"parts": [{"part": k + 1, "exists": v} for k, v in enumerate(said)]}, form or self.form, {1: 0, 2: 1, 3: 2}, [{}] * blocks)
+
+    def test_both_have_to_say_so(self):
+        self.assertEqual(self.gone([True, False, False], 1), [1, 2])
+        self.assertEqual(self.gone([True, False, False], 3), [])              # as many outlined as read
+        self.assertEqual(self.gone([True, True, True], 1), [])                # the check sees them all
+        self.assertEqual(self.gone([True, False, False], 0), [])              # nothing outlined
+
+    def test_no_more_than_there_are_too_many_the_smallest_first_and_never_the_main_one(self):
+        self.assertEqual(self.gone([True, False, False], 2), [1])
+        self.assertEqual(self.gone([False, False, False], 1), [1, 2])
+        self.assertEqual(self.gone([True, False, False], 1, dict(self.form, units=3)), [])      # a row's houses
+
+    def test_a_part_left_out_is_out_of_every_list(self):
+        from blueprint.arbiter import drop_parts
+        read = {"form": {"parts": [{"part": "main"}, {"part": "tower"}, {"part": "wing"}]}, "roofs": [1, 2, 3],
+                "looks": {"parts": ["a", "b", "c"], "features": {}}}
+        drop_parts(read, [1])
+        self.assertEqual([p["part"] for p in read["form"]["parts"]], ["main", "wing"])
+        self.assertEqual((read["roofs"], read["looks"]["parts"]), ([1, 3], ["a", "c"]))
+
+def facade(storeys, across, high=600, wide=240, pier=(200, 190, 170), glass=(40, 50, 60)):
+    """A photo of nothing but a wall: `storeys` rows of `across` dark windows on it."""
+    rgb = np.zeros((high, wide, 3), np.uint8) + np.array(pier, np.uint8)
+    y, x = np.arange(high) * storeys / high % 1, np.arange(wide) * across / wide % 1
+    rgb[np.outer((y > 0.3) & (y < 0.8), (x > 0.25) & (x < 0.75))] = glass
+    return rgb
+
+
+class TallBuildings(unittest.TestCase):
+    """Heights, windows and plans of buildings too big to outline window by window."""
+
+    def test_windows_that_repeat_are_counted(self):
+        from blueprint import grid
+        got = grid.read(facade(20, 10), [0, 0, 1, 1])
+        self.assertAlmostEqual(got["storeys"], 20, delta=0.5)
+        self.assertAlmostEqual(got["across"], 10, delta=0.6)
+        self.assertLess(max(got["dark"]), 80)
+        self.assertGreater(min(got["light"]), 150)
+        self.assertIsNone(grid.read(np.full((600, 240, 3), 128, np.uint8), [0, 0, 1, 1]))         # nothing repeats
+
+    def test_boards_and_bricks_are_not_storeys(self):
+        from blueprint import grid
+        self.assertTrue(grid.believed({"storeys": 38.0}, (30, 25)))
+        self.assertFalse(grid.believed({"storeys": 60.0}, (2, 2)))
+        self.assertFalse(grid.believed({"storeys": 200.0}, (12, 10)))
+        self.assertFalse(grid.believed(None, (30, 25)))
+
+    def test_a_count_replaces_what_was_guessed(self):
+        from blueprint import grid
+        read = {"form": {"parts": [{"part": "main", "storeys": 12, "width_m": 20, "eave_m": 36.0, "roof": "flat"}]}}
+        blocks = [{"block": "main", "wall": [0, 0, 1, 1], "top": None, "roof": "flat", "span": [0, 1], "storeys": 12}]
+        grid.count(read, blocks, facade(20, 10), np.ones((600, 240), bool))
+        p = read["form"]["parts"][0]
+        self.assertEqual((p["storeys"], blocks[0]["storeys"], p["windows_across"]), (20, 20, 10))
+        self.assertAlmostEqual(p["eave_m"], 60.0, delta=0.1)
+        self.assertEqual(grid.masses(read["form"])[:2], ("p0", "tier1"))
+        colours = {"wall": (30.0, 0.0, 0.0), "parts": {}}
+        grid.own_colours(colours, [p])
+        self.assertGreater(colours["wall"][0], 65)                          # its piers', not the mean with its windows
+
+    def test_a_towers_steps_lean_and_point_come_from_its_outline(self):
+        from blueprint import grid
+        walls = [{"wall": [0.25, 0.0, 0.75, 1.0]}]
+        stepped, leaning, pointed = (np.zeros((400, 200), bool) for _ in range(3))
+        stepped[200:, 50:150] = stepped[:200, 75:125] = True
+        for y in range(400):
+            half = 25 + 25 * y / 400
+            leaning[y, int(100 - half):int(100 + half)] = True
+        pointed[100:, 50:150] = pointed[:100, 95:105] = True
+        got = grid.profile(stepped, walls, 0.05, False, True)
+        self.assertEqual([t[0] for t in got["tiers"]], [10, 10])
+        self.assertAlmostEqual(got["tiers"][1][1], 0.5, delta=0.05)
+        self.assertAlmostEqual(grid.profile(leaning, walls, 0.05, False, False, True)["taper"], 0.55, delta=0.08)
+        self.assertEqual(grid.profile(pointed, walls, 0.05, True, False)["crown"]["storeys"], 5)
+        self.assertIsNone(grid.profile(pointed, walls, 0.05, False, False)["crown"])            # only where the reading has one
+
+    def test_how_slender_a_building_is(self):
+        from blueprint.segment import slender
+        mask = np.zeros((400, 200), bool)
+        mask[20:380, 60:140] = True
+        self.assertAlmostEqual(slender(mask), 4.5, delta=0.1)
+        mask[360:380, 20:180] = True                                        # low things at its foot
+        self.assertAlmostEqual(slender(mask), 4.5, delta=0.1)
+        mask[20:380, :140] = True
+        self.assertEqual(slender(mask), 0.0)                                # it runs out of the photo
+
+    def test_neighbours_further_away_are_cut_out(self):
+        from blueprint.segment import by_distance
+        dist, mask = np.full((200, 200), 50.0), np.zeros((200, 200), bool)
+        mask[20:180, 40:120] = mask[60:180, 121:180] = True
+        dist[20:180, 40:120], dist[60:180, 121:180] = 10.0, 25.0
+        blocks = [{"wall": [0.2, 0.1, 0.6, 0.9], "top": None}]
+        new, other, _ = by_distance(mask, mask, dist, np.ones_like(mask), blocks)
+        self.assertGreater(new[30:170, 45:115].mean(), 0.95)
+        self.assertLess(new[70:170, 130:170].mean(), 0.05)
+        self.assertEqual(list(other), [])
+        dist[60:180, 121:180] = 10.5                                        # its own wing, hardly further
+        self.assertGreater(by_distance(mask, mask, dist, np.ones_like(mask), blocks)[0][70:170, 130:170].mean(), 0.95)
+
+    def test_two_buildings_one_behind_the_other(self):
+        from blueprint import arbiter
+        from blueprint.segment import by_distance
+        dist, mask = np.full((200, 200), 90.0), np.zeros((200, 200), bool)
+        mask[10:110, 60:160] = mask[110:190, 20:130] = True
+        dist[10:110, 60:160], dist[110:190, 20:130] = 60.0, 20.0
+        blocks = [{"block": "tower", "wall": [0.3, 0.05, 0.8, 0.55], "top": None, "roof": "flat", "span": [0.3, 0.8], "storeys": 30},
+                  {"block": "main", "wall": [0.1, 0.55, 0.65, 0.95], "top": None, "roof": "flat", "span": [0.1, 0.65], "storeys": 3}]
+        new, other, _ = by_distance(mask, mask, dist, np.ones_like(mask), blocks)
+        self.assertEqual(list(other), [1])
+        self.assertLess(new[120:185, 25:125].mean(), 0.05)
+        read = {"form": {"parts": [{"part": "tower", "storeys": 30, "share": 50}, {"part": "main", "storeys": 3, "share": 50}]}}
+        now = arbiter.apply({}, read, blocks, [], [], [{}, {"other": True}])
+        self.assertEqual([b["block"] for b in now["blocks"]], ["tower"])
+        self.assertEqual([p["part"] for p in now["read"]["form"]["parts"] if p.get("storeys") == 3], [])
+
+    def test_settled_boxes_follow_the_new_frame(self):
+        from blueprint.arbiter import reframed
+        settled = {"rooftop": [{"box": [0.5, 0.5, 1.0, 1.0]}]}
+        got = reframed(settled, {"frame_first": [0, 0, 200, 200], "frame": [100, 100, 200, 200]})
+        self.assertEqual(got["rooftop"][0]["box"], [0.0, 0.0, 1.0, 1.0])
+        self.assertEqual(settled["rooftop"][0]["box"], [0.5, 0.5, 1.0, 1.0])
+        self.assertIs(reframed(settled, {"frame": [0, 0, 1, 1]}), settled)
+
+    def test_a_tower_is_built_as_slender_as_the_photo_has_it(self):
+        from blueprint.compose import compose
+        measured = {"width_m": 30.0, "depth_m": 30.0, "height_m": 30.0}
+        for storeys, slender in ((14, 4.0), (8, 2.0), (14, 0.0)):
+            bp = compose({"parts": [{"part": "main", "storeys": storeys, "width_m": 30, "eave_m": 30, "roof": "flat"}]}, "modern", "skyscraper",
+                         dict(measured, slender=slender))
+            m = bp["masses"][0]
+            if slender:
+                self.assertAlmostEqual(m["walls"] / m["w"], slender, delta=0.15 * slender)
+            self.assertAlmostEqual(m["w"], m["d"], delta=2)                 # its depth goes with its width
+            build(load(bp))
+
+    def test_a_counted_wall_has_its_windows(self):
+        from blueprint.compose import compose
+        form = {"parts": [{"part": "main", "storeys": 30, "width_m": 30, "eave_m": 100, "roof": "flat", "counted": True, "windows_across": 9, "window_style": "rect",
+                           "glass": [40, 50, 60]}]}
+        bp = compose(form, "modern", "skyscraper", {"width_m": 30.0, "depth_m": 30.0, "height_m": 100.0, "slender": 3.0})
+        windows = [o for o in bp["openings"] if o["kind"] == "window" and o["side"] == "south"]
+        self.assertGreater(len({o["y"] for o in windows}), 25)
+        self.assertEqual(len({o["u"] for o in windows}), 9)
+        self.assertIn(bp["masses"][0].get("materials", {}).get("window", bp["materials"]["window"]), ("gray_stained_glass", "black_stained_glass"))
+        build(load(bp))
+
+    def test_a_towers_shape_is_built_from_its_outline(self):
+        from blueprint.compose import compose
+        form = {"parts": [{"part": "main", "storeys": 20, "width_m": 24, "eave_m": 60, "roof": "flat", "counted": True, "windows_across": 8}],
+                "profile": {"tiers": [[12, 1.0], [8, 0.6]], "taper": None, "crown": {"storeys": 6, "wide": 0.3}}}
+        measure = {"width_m": 24.0, "depth_m": 24.0, "height_m": 80.0, "slender": 3.0}
+        bp = compose(form, "art_deco", "skyscraper", measure)
+        by = {m["id"]: m for m in bp["masses"]}
+        self.assertAlmostEqual(by["tier1"]["w"] / by["p0"]["w"], 0.6, delta=0.12)
+        self.assertIn("spire", by)
+        self.assertTrue([o for o in bp["openings"] if o["mass"] == "tier1"])                   # its steps have windows too
+        build(load(bp))
+        lean = compose(dict(form, profile={"tiers": [[20, 1.0]], "taper": 0.5, "crown": None}), "modern", "skyscraper", measure)
+        m = lean["masses"][0]
+        self.assertAlmostEqual((m["w"] - 2 * m["taper"]) / m["w"], 0.5, delta=0.12)
+
+    def test_a_mast_is_no_spire_and_a_glass_screen_no_lantern(self):
+        from blueprint.compose import compose
+        parts = [{"part": "tower", "storeys": 20, "width_m": 12, "eave_m": 60, "roof": "flat", "roof_seen": {"tower_top": "spire"}},
+                 {"part": "main", "storeys": 10, "width_m": 24, "eave_m": 30, "roof": "flat"}]
+        bp = compose({"parts": parts, "crown": "antenna"}, "modern", "skyscraper", None)
+        tower = next(m for m in bp["masses"] if m["id"] == "p0")
+        self.assertEqual(tower["roof"]["type"], "flat")
+        mast = next(f for f in bp["features"] if f["kind"] == "stack")
+        self.assertTrue(tower["x"] <= mast["x"] < tower["x"] + tower["w"] and mast["y"] >= tower["y"] + tower["walls"])
+        self.assertEqual(next(m for m in compose({"parts": parts}, "modern", "skyscraper", None)["masses"] if m["id"] == "p0")["roof"]["type"], "spire")
+        parts[0]["roof_seen"] = {"tower_top": "lantern"}
+        kinds = lambda kind: [f["kind"] for f in compose({"parts": parts}, "modern", kind, None)["features"]]      # noqa: E731
+        self.assertNotIn("lantern", kinds("office"))
+        self.assertIn("lantern", kinds("church"))
+
+    def test_a_wedge(self):
+        bp = {"masses": [{"id": "m", "x": 0, "z": 0, "w": 15, "d": 25, "y": 0, "storeys": 2, "storey_h": 5, "shape": "wedge", "prow": 3,
+                          "corner_trim": False, "roof": {"type": "flat"}}]}
+        b = build(load(bp))
+        wide = lambda z: [x for x in range(15) if cell(b, x, 3, z)[0] != "air"]      # noqa: E731
+        self.assertEqual((min(wide(0)), max(wide(0))), (0, 14))
+        self.assertEqual(max(wide(24)) - min(wide(24)), 2)
+        with self.assertRaises(BlueprintError):
+            load({"masses": [dict(bp["masses"][0], roof={"type": "gable"})]})
+        with self.assertRaises(BlueprintError):
+            load({"masses": [dict(bp["masses"][0], prow=40)]})
+
+    def test_a_building_said_to_be_a_wedge_is_built_as_one(self):
+        from blueprint import arbiter
+        from blueprint.compose import compose
+        read = {"form": {"parts": [{"part": "main", "storeys": 12, "width_m": 14, "depth_m": 30, "eave_m": 40, "roof": "flat", "share": 100}]}}
+        now = arbiter.apply({"plan": {"is": "wedge"}}, read, [], [], [])
+        self.assertEqual(now["read"]["form"]["parts"][0]["shape"], "wedge")
+        self.assertNotIn("shape", arbiter.apply({"plan": {"is": "box"}}, read, [], [], [])["read"]["form"]["parts"][0])
+        bp = compose(now["read"]["form"], "classical", "skyscraper", None)
+        m = bp["masses"][0]
+        self.assertEqual(m["shape"], "wedge")
+        self.assertGreater(m["d"], m["w"])
+        self.assertGreater(len([o for o in bp["openings"] if o["side"] == "west"]), 20)
+        self.assertEqual(len([o for o in bp["openings"] if o["side"] == "west"]), len([o for o in bp["openings"] if o["side"] == "east"]))
+        build(load(bp))
+
+    def test_which_buildings_are_asked_for_their_plan(self):
+        from blueprint.arbiter import may_be_wedge
+        self.assertTrue(may_be_wedge([{"storeys": 20, "roof": "flat", "width_m": 14}]))
+        self.assertFalse(may_be_wedge([{"storeys": 2, "roof": "flat", "width_m": 14}]))
+        self.assertFalse(may_be_wedge([{"storeys": 5, "roof": "gable", "width_m": 14}]))
+        self.assertFalse(may_be_wedge([{"storeys": 20, "roof": "flat", "width_m": 14, "shape": "round"}]))
+        self.assertFalse(may_be_wedge([]))
+
+    def test_a_stretch_of_a_counted_wall_is_not_painted(self):
+        from blueprint import front
+        from blueprint.compose import compose
+        bp = load(compose({"parts": [{"part": "main", "storeys": 8, "width_m": 20, "roof": "flat"}], "wall": {"material": "concrete", "colour": "white"}}))
+        items = [{"kind": "wall", "box": [0, 0, 1, 1], "material": "concrete", "colour": "white", "part": "main", "lab": [90, 0, 0]},
+                 {"kind": "wall", "box": [0.3, 0.1, 0.6, 0.9], "material": "brick", "colour": "red", "part": "main", "lab": [40, 40, 25]}]
+        cam = {"yaw": 0.0, "eye": 0.5, "dist": 6.0, "tilt": 0.0}
+        panels = lambda **kw: [o for o in front.draw_on(bp, items, cam, **kw)[0]["openings"] if o["kind"] == "panel"]      # noqa: E731
+        self.assertTrue(panels())
+        self.assertFalse(panels(counted=("p0",)))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1434,6 +1695,61 @@ class ComposeStructures(unittest.TestCase):
         bp = self.compose(f, "japanese", "castle")
         self.assertGreater(len(bp["masses"]), 3)
         self.assertFalse([m for m in bp["masses"] if str(m["id"]).startswith("tower")])
+
+    def test_a_stepped_tower_has_no_floors_beside_its_upper_steps(self):
+        from blueprint.build import footprint
+        f = {"parts": [{"part": "main", "storeys": 30, "roof": "spire", "width_m": 30}], "tiers": [10, 10, 10], "crown": "stepped"}
+        bp = self.compose(f, "art_deco", "skyscraper")
+        steps = [m for m in bp["masses"] if m["id"] == "p0" or str(m["id"]).startswith("tier")]
+        self.assertEqual(len(steps), 3)
+        self.assertLess(max(steps[0]["floors"]), steps[0]["walls"])
+        self.assertEqual([m["roof"]["type"] for m in steps], ["flat"] * 3)
+        b, second = build(bp), steps[1]
+        row = second["y"] + second["walls"] // 2 - b["origin"][1]
+        self.assertLessEqual(int(b["shape"][:, row].any(axis=1).sum()), second["w"] + 2)
+        self.assertEqual(len({x for x, z in footprint(second)}), second["w"])
+
+    def test_the_roof_of_a_stepped_building_is_on_its_top_step(self):
+        f = self.form(tiers=[2, 2, 2])
+        f["parts"][0].update(storeys=6, roof="pyramid")
+        steps = [m for m in self.compose(f, "other", "mosque_temple")["masses"] if m["id"] == "p0" or str(m["id"]).startswith("tier")]
+        self.assertEqual([m["roof"]["type"] for m in steps], ["flat", "flat", "pyramid"])
+
+    def test_no_building_is_higher_than_a_world(self):
+        from blueprint.compose import TALL, _height
+        for storeys, extra in ((80, {"crown": "spire"}), (110, {}), (110, {"crown": "antenna"}), (100, {"tiers": [40, 30, 30], "crown": "spire"}),
+                               (90, {"towers": {"count": 2, "roof": "spire", "where": "corners"}})):
+            f = {"parts": [{"part": "main", "storeys": storeys, "roof": "flat", "window_style": "curtain"},
+                           {"part": "wing", "storeys": storeys // 2, "roof": "flat"}], **extra}
+            bp = self.compose(f, "modern", "skyscraper")
+            high = build(bp)["shape"].shape[1]
+            self.assertLessEqual(high, TALL + 8, (storeys, extra))
+            self.assertGreater(high, TALL * 0.7, (storeys, extra))          # as high as it can be
+            self.assertLess(abs(high - _height(bp)), 12)
+            main, wing = bp["masses"][0], bp["masses"][1]
+            if not extra:
+                self.assertAlmostEqual(wing["walls"] / main["walls"], 0.5, delta=0.05)
+
+    def test_a_crown_read_again_as_a_tower_is_built_once(self):
+        f = {"parts": [{"part": "main", "storeys": 30, "roof": "flat"}], "crown": "spire",
+             "towers": {"count": 1, "shape": "square", "roof": "spire", "where": "centre"}}
+        ids = [str(m["id"]) for m in self.compose(f, "modern", "skyscraper")["masses"]]
+        self.assertFalse([i for i in ids if i.startswith("tower")])
+        self.assertTrue({"crown", "spire"} <= set(ids))
+        f["towers"] = {"count": 2, "shape": "square", "roof": "flat", "where": "corners"}      # not the crown
+        self.assertTrue([m for m in self.compose(f, "modern", "skyscraper")["masses"] if str(m["id"]).startswith("tower")])
+
+    def test_what_crowns_a_narrowing_tower_fits_its_top(self):
+        f = {"parts": [{"part": "main", "storeys": 60, "roof": "flat"}], "crown": "spire", "tapered": True}
+        bp = self.compose(f, "modern", "skyscraper")
+        ms = {m["id"]: m for m in bp["masses"]}
+        self.assertGreater(ms["p0"].get("taper", 0), 0)
+        self.assertLessEqual(ms["crown"]["w"], ms["p0"]["w"] - 2 * ms["p0"]["taper"])
+        self.assertLess(ms["spire"]["w"], ms["crown"]["w"])
+        b, m = build(bp), ms["p0"]                                           # no sill hangs beside the narrower walls
+        row = m["y"] + m["walls"] - 3 - b["origin"][1]
+        for y in range(row - 6, row):
+            self.assertLessEqual(int(b["shape"][:, y].any(axis=1).sum()), m["w"] - 2 * m["taper"] + 4)
 
     def test_a_belvedere_read_as_a_tower_and_a_cupola_is_the_cupola(self):
         f = self.form(cupola=True, towers={"count": 1, "shape": "octagonal", "roof": "spire", "where": "centre"})
@@ -1749,6 +2065,57 @@ class PhotoPlaces(unittest.TestCase):
         same_walls(read, [block], [{"kind": "wall", "material": "brick", "box": [0, 0, 1, 1]}])
         self.assertEqual(read["looks"]["parts"][0]["wall"]["material"], "brick")
 
+    def test_a_wall_in_deep_shade_has_no_colour_of_its_own(self):
+        from blueprint.front import _shaded
+        self.assertTrue(_shaded({"lab": [10, 2, 5]}, {"lab": [60, 0, 0]}))
+        self.assertFalse(_shaded({"lab": [30, 2, 5]}, {"lab": [60, 0, 0]}))
+        self.assertFalse(_shaded({"lab": [10, 2, 5]}, {"lab": [20, 0, 0]}))      # the building is dark
+        self.assertFalse(_shaded({}, {"lab": [60, 0, 0]}))
+
+    def test_a_chimney_stands_on_the_roof_and_not_on_the_one_it_replaces(self):
+        from blueprint.front import draw_on
+        tops = []
+        for old in ([], [{"kind": "chimney", "x": 15, "z": 4, "w": 2, "d": 2, "top": 24}]):
+            bp = self.bp(features=old)
+            drawn = [Drawing.item(self, bp, "chimney", 15, 17, 12, 18, sure=True)]
+            tops += [f["top"] for f in draw_on(bp, drawn, self.CAM)[0]["features"] if f["kind"] == "chimney"]
+        self.assertEqual(len(tops), 2)
+        self.assertEqual(tops[0], tops[1])
+
+    def test_no_window_above_a_wall_without_a_gable(self):
+        from blueprint.facade import place_openings
+        from blueprint.build import wall_rows
+        for roof in ("spire", "cone", "pyramid", "hip"):
+            bp = load({"materials": {"wall": "bricks"}, "masses": [{"id": "p0", "x": 0, "z": 0, "w": 11, "d": 11, "y": 0, "storeys": 3,
+                                                                    "storey_h": 5, "roof": {"type": roof, "pitch": 2.0, "overhang": 1}}]})
+            rows = wall_rows(bp["masses"][0])
+            for low, high in ((-2, 1), (-1, 3), (0, 3)):
+                box = Drawing.item(self, bp, "wall", 4, 7, rows + low, rows + high)["box"]
+                got, _ = place_openings(bp, [{"label": "window", "box": box}], self.CAM)
+                self.assertTrue(all(o["y"] + o["h"] <= rows for o in got["openings"] if o["kind"] == "window"), roof)
+
+    def test_a_box_given_twice_is_one_opening(self):
+        from blueprint.facade import once
+        box = lambda label, *b: {"label": label, "box": list(b)}      # noqa: E731
+        kinds = lambda *q: [o["label"] for o in once(list(q), (1000, 1000))]      # noqa: E731
+        self.assertEqual(kinds(box("door", 0, 0, 100, 100), box("garage_door", 0, 0, 100, 100)), ["garage_door"])
+        self.assertEqual(kinds(box("garage_door", 0, 0, 40, 100), box("door", 0, 0, 40, 100)), ["door"])
+        self.assertEqual(kinds(box("window", 0, 0, 40, 100), box("window", 1, 0, 40, 100)), ["window"])
+        self.assertEqual(len(kinds(box("window", 0, 0, 40, 100), box("window", 30, 0, 70, 100))), 2)
+
+    def test_a_lower_wall_all_along_the_front_goes_round_the_part(self):
+        from blueprint.front import draw_on
+        bp = self.bp(materials={"wall": "smooth_quartz"})
+        rows = [Drawing.item(self, bp, "wall", 0, 21, 3, 10, material="stucco", colour="white", lab=[85, 0, 0]),
+                Drawing.item(self, bp, "wall", 0, 21, 0, 3, material="brick", colour="red", lab=[40, 30, 20])]
+        m = draw_on(bp, rows, self.CAM)[0]["masses"][0]
+        self.assertTrue(m["lower_wall"] and 2 < m["lower_wall"]["rows"] < 6)
+
+    def test_stepped_gables_the_description_names(self):
+        from blueprint.refine import STEPPED
+        self.assertTrue(STEPPED.search("a distinctive crow-stepped gable") and STEPPED.search("Stepped Gable roof"))
+        self.assertFalse(STEPPED.search("there is no stepped gable"))
+
     def test_which_way_a_roof_runs_in_3d(self):
         from blueprint.arbiter import _measured
         from blueprint.measure import roof_ways
@@ -1807,6 +2174,80 @@ class Outlined(unittest.TestCase):
         self.assertLess(got[1]["pitch_deg"], 30)                            # as low as it is outlined
         self.assertIsNone(outlined(form, [], 2.0))
 
+    def test_a_roof_outlined_as_wall_too_ends_the_wall_at_the_eave(self):
+        from blueprint.massing import settle
+        got = lambda *a: settle(self.block(*a), self.MASK)[0]["wall"]      # noqa: E731
+        self.assertEqual(got([200, 200, 800, 900], [200, 100, 800, 500], "main", "gable end to the camera"), [0.2, 0.5, 0.8, 0.9])
+        self.assertEqual(got([200, 200, 800, 900], [200, 200, 800, 400], "main", "hip"), [0.2, 0.4, 0.8, 0.9])
+        self.assertAlmostEqual(got([300, 300, 700, 900], [100, 100, 900, 700], "main", "gable end to the camera")[1], 0.4)      # wide eaves
+        for roof, top in (([200, 100, 800, 400], "hip"), ([200, 200, 800, 400], "flat"), ([200, 100, 800, 220], "gable end to the camera")):
+            self.assertEqual(got([200, 200, 800, 900], roof, "main", top), [0.2, 0.2, 0.8, 0.9])
+
+    def test_a_wall_behind_a_porch_goes_down_to_the_ground(self):
+        from blueprint.massing import to_ground
+        wall = lambda porch, doors=(): to_ground([{"wall": [0.2, 0.2, 0.8, 0.5]}], [porch], list(doors), 0.95)[0]["wall"][3]      # noqa: E731
+        self.assertEqual(wall([0.1, 0.5, 0.9, 0.9]), 0.9)
+        self.assertEqual(wall([0.1, 0.5, 0.9, 1.0]), 0.95)                  # not below the building
+        self.assertEqual(wall([0.1, 0.5, 0.9, 0.9], [[0.4, 0.6, 0.5, 0.8]]), 0.8)      # the steps come further down than the wall
+        self.assertEqual(wall([0.2, 0.5, 0.4, 0.9]), 0.5)                   # a small porch hides little of it
+        self.assertEqual(wall([0.1, 0.7, 0.9, 0.9]), 0.5)                   # not under this wall
+
+    def test_an_arcades_arches_stand_where_they_are_outlined(self):
+        from blueprint import porches
+        from blueprint.compose import compose
+        bp = load(compose({"parts": [{"part": "main", "storeys": 2, "width_m": 24, "roof": "flat"}], "arcade": True}))
+        arches = lambda q: [o for o in q["openings"] if o["kind"] == "arch"]      # noqa: E731
+        self.assertGreater(len(arches(bp)), 2)
+        item = {"what": "veranda", "held": "arches", "supports": 3, "rail": "none", "roofed": True, "colour": "white", "box": [0.0, 0.6, 0.5, 1.0]}
+        got = dict(bp, features=list(bp["features"]), openings=list(bp["openings"]), materials=dict(bp["materials"]))
+        porches.put(got, build(bp), [item], {"yaw": 0.0, "eye": 0.3, "dist": 4.0, "tilt": 1.0}, {}, [[0.0, 0.3, 1.0, 1.0]])
+        self.assertEqual(len(arches(got)), 2)                               # as many as stand between three supports
+        self.assertLess(max(o["u"] + o["w"] for o in arches(got)), 0.7 * bp["masses"][0]["w"])
+        self.assertFalse([f for f in got["features"] if f["kind"] == "porch"])      # cut in the wall, no porch before it
+        build(load(got))
+
+    def test_a_tower_behind_the_front_leaves_the_front_whole(self):
+        from blueprint.compose import compose
+        from blueprint.massing import outlined, settle
+        blocks = settle(self.block([200, 500, 700, 950], [200, 300, 700, 500], "main", "gable end to the camera", 3)
+                        + self.block([500, 150, 700, 600], [500, 50, 700, 150], "tower", "spire", 5), self.MASK)
+        form = {"parts": [{"part": "main", "width_m": 18, "depth_m": 15, "eave_m": 9, "storeys": 3, "roof": "gable"},
+                          {"part": "tower", "width_m": 8, "depth_m": 8, "eave_m": 15, "storeys": 5, "roof": "pyramid"}]}
+        main, tower = load(compose(outlined(form, blocks, 1.0)))["masses"][:2]
+        self.assertGreater(main["w"], 1.8 * tower["w"])
+        self.assertGreaterEqual(tower["x"], main["x"])
+        self.assertLessEqual(tower["x"] + tower["w"], main["x"] + main["w"])
+        self.assertLess(tower["z"] + tower["d"], main["z"] + main["d"])     # set back from the front
+        beside = settle(self.block([200, 500, 500, 950], [200, 300, 500, 500]) + self.block(
+            [500, 150, 700, 950], [500, 50, 700, 150], "tower", "spire", 5), self.MASK)
+        self.assertFalse(any("within" in b for b in beside))
+
+    def test_a_portico_where_it_is_outlined(self):
+        from blueprint.porches import _portico
+        m = {"id": "p0", "w": 30, "roof": {"type": "gable", "ridge": "z"}}
+        at = lambda u0, u1, n=6, m=m: (lambda q: (_portico(q, m, u0, u1, n), q["features"][0])[1])(      # noqa: E731
+            {"features": [{"kind": "portico", "mass": "p0", "side": "south", "u": 8, "w": 14, "columns": 4, "thick": 1}]})
+        self.assertEqual([at(2, 28)[k] for k in ("u", "w", "columns")], [0, 30, 6])      # the gable is its pediment
+        self.assertEqual([at(5, 20)[k] for k in ("u", "w")], [5, 15])
+        self.assertEqual([at(24, 30)[k] for k in ("u", "w")], [8, 14])      # another porch, off to a side
+        self.assertEqual(at(8, 14, 9)["columns"], 3)                        # room between them
+
+    def test_one_porch_along_two_parts_has_one_row_of_posts(self):
+        from blueprint import porches
+        from blueprint.compose import compose
+        bp = load(compose({"parts": [{"part": "main", "storeys": 2, "width_m": 12, "roof": "hip"},
+                                     {"part": "wing", "storeys": 2, "width_m": 12, "roof": "hip"}]}))
+        item = {"what": "porch", "held": "columns", "supports": 5, "rail": "none", "roofed": True, "colour": "white", "box": [0.0, 0.7, 1.0, 1.0]}
+        got = dict(bp, features=[dict(f) for f in bp["features"]], materials=dict(bp["materials"]))
+        porches.put(got, build(bp), [item], {"yaw": 0.0, "eye": 0.3, "dist": 4.0, "tilt": 1.0}, {})
+        left = {m["id"]: m["x"] for m in bp["masses"]}
+        new = [f for f in got["features"] if f["kind"] == "porch"]
+        self.assertEqual(len(new), 2)
+        self.assertEqual(sum(len(f["posts"]) for f in new), 5)
+        at = sorted(left[f["mass"]] + p for f in new for p in f["posts"])
+        self.assertGreater(min(b - a for a, b in zip(at, at[1:])), 2)
+        build(load(got))
+
     def test_porches_as_outlined(self):
         from blueprint import porches
         from blueprint.compose import compose
@@ -1824,6 +2265,14 @@ class Outlined(unittest.TestCase):
         gone = dict(bp, features=list(bp["features"]), materials=dict(bp["materials"]))
         porches.put(gone, build(bp), [], cam, {"porch": False, "veranda": False})
         self.assertFalse([f for f in gone["features"] if f["kind"] == "porch"])      # neither outlined nor said
+
+    def test_colours_named_as_often_as_each_other_are_settled_the_same_way_every_time(self):
+        from blueprint import porches
+        porch = lambda colour, x1: {"what": "porch", "colour": colour, "box": [0.0, 0.5, x1, 1.0]}       # noqa: E731
+        for a, b in ((0.3, 0.9), (0.9, 0.3)):                                # the wider porch's
+            bp = {"masses": [{"id": "p0"}], "materials": {}}
+            porches._paint(bp, [porch("white", a), porch("brown", b)], None)
+            self.assertEqual(bp["materials"]["railing"] == "pale_oak_planks", a > b)
 
     def test_supports_and_painted_shutters(self):
         from blueprint.compose import compose

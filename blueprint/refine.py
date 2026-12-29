@@ -13,7 +13,9 @@ it rates nearly every build 8 or 9 of 10. It is only asked about the photo.
    outlined on the photo (`massing`); the one that matches the photo is kept.
 2. The photo-only check (`check_round`): the vision model answers questions about the photo
    alone for each of the build's parts (its roof, level, storeys, garage doors...), twice with
-   the choices reversed, and the code compares the answers with the build.
+   the choices reversed, and the code compares the answers with the build. Parts it says are not
+   there, where the outlines count fewer too (`absent`), are left out and the building built again,
+   and that build is kept unless it matches the photo worse.
 3. Rounds of corrections (`edits`) the measures or the build's conflicts point to. Each is
    built and judged by the measures it should move (`AFFECTS`), and the best one kept.
 
@@ -38,6 +40,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import sys
 import time
 from collections import Counter
@@ -168,8 +172,15 @@ def outlines_of(stem: str, out: Path, read: dict, facts: dict, size) -> tuple:
     from . import massing, porches
     from .front import framed
     outlines, drawing = _json(out / f"{stem}.outlines.json") or {}, _json(out / f"{stem}.drawing.json") or {}
-    mask = np.array(Image.open(out / "_work" / stem / "mask.png")) > 127
-    return (massing.settle(outlines.get("blocks"), mask), porches.settle(outlines.get("porches"), facts["frame"], size),
+    work = out / "_work" / stem
+    # (the cut-out as it was when the blocks were numbered: `measure.put_right`)
+    mask = np.array(Image.open(work / ("first.png" if (work / "first.png").is_file() else "mask.png"))) > 127
+    stands = porches.settle(outlines.get("porches"), facts["frame"], size)
+    x0, y0, x1, y1 = facts["frame"]
+    ground = [[(p["box"][q] * (x1 - x0) + x0) / size[0] if q % 2 == 0 else (p["box"][q] * (y1 - y0) + y0) / size[1] for q in range(4)]
+              for p in stands if p["what"] != "balcony"]
+    doors = [[v / 1000.0 for v in o["box"]] for o in facts.get("openings") or [] if "door" in str(o.get("label"))]
+    return (massing.to_ground(massing.settle(outlines.get("blocks"), mask), ground, doors, y1 / size[1]), stands,
             framed(drawing, facts["frame"], size))
 
 
@@ -374,6 +385,9 @@ def evaluate_bp(bp: dict, ctx: dict, state: dict | None = None, place: bool = Tr
             "diag": score.diagnose(pf, bf) if scores else {}}
 
 
+STEPPED = re.compile(r"(?<!no )(?<!not a )(?<!without )(crow-?)?stepped gable", re.I)
+
+
 def placed(bp: dict, ctx: dict) -> tuple:
     """A blueprint with the photo's openings: its boxes seen through the photo's camera, else where
     MapAnything put them."""
@@ -390,7 +404,7 @@ def placed(bp: dict, ctx: dict) -> tuple:
         notes = {"grown": [], "lost": []}
     if ctx.get("items") and ctx.get("camera"):
         bp, more = front.draw_on(bp, ctx["items"], ctx["camera"], ctx.get("bays", True), ctx.get("walls"),
-                                 ctx.get("stand"))
+                                 ctx.get("stand"), ctx.get("counted") or ())
         notes = dict(notes, drawn=more)
     if ctx.get("porches") is not None and ctx.get("camera"):
         from . import porches
@@ -417,23 +431,29 @@ def _scores(res: dict) -> dict:
     return summary(res["scores"]) if res.get("scores") else {}
 
 
-def context(stem: str, out: Path) -> tuple:
+def context(stem: str, out: Path, gone=()) -> tuple:
     """(ctx, photo, read): what `evaluate` measures builds of one prepared photo with: its
     measures (`score.photo_facts`, and its openings on the building when MapAnything placed
-    them), its measurement, and the photo's camera (`camera`) to draw builds with."""
+    them), its measurement, and the photo's camera (`camera`) to draw builds with. `gone`: the numbers of
+    the reading's parts to leave out (`absent`)."""
     from PIL import Image
 
-    from . import arbiter, camera, score, segment
+    from . import arbiter, camera, facade, grid, score, segment
+    from .compose import SLENDER
     read = _json(out / f"{stem}.read.json")
     facts = _json(out / f"{stem}.photo.json") or {}
     work = out / "_work" / stem
     photo = Image.open(work / "photo.png").convert("RGB")
+    facts["openings"] = facade.once(facts.get("openings"), photo.size)
     measure = trusted_measure(out, stem, facts)
     now = None                                         # its outlines and its reading, their disagreements settled
     if facts.get("ok") and read:
-        now = arbiter.apply(_json(out / f"{stem}.settled.json"), read, *outlines_of(stem, out, read, facts, photo.size),
+        now = arbiter.apply(arbiter.reframed(_json(out / f"{stem}.settled.json"), facts), read, *outlines_of(stem, out, read, facts, photo.size),
                             (measure or {}).get("roofs"))
         read = now["read"]
+        if gone:
+            arbiter.drop_parts(read, gone)
+        grid.count(read, now["blocks"], np.array(photo), np.array(Image.open(work / "mask.png")) > 127)
     pf = None
     if facts.get("ok"):
         seg = {"mask": np.array(Image.open(work / "mask.png")) > 127,
@@ -465,13 +485,22 @@ def context(stem: str, out: Path) -> tuple:
         colours = segment.part_colours(np.array(photo), seg["mask"] & ~seg["occluders"],
                                        [p for p in ((read or {}).get("form") or {}).get("parts") or [] if isinstance(p, dict)],
                                        score.boxes_mask(boxes, seg["mask"].shape))
-    ctx = {"measure": measure, "colours": colours, "photo_facts": pf, "camera": camera.from_measure(side, measure), "size": 512,
+    grid.own_colours(colours, [p for p in ((read or {}).get("form") or {}).get("parts") or [] if isinstance(p, dict)])
+    cam = camera.from_measure(side, measure)
+    if measure and float(measure.get("slender") or 0) >= SLENDER:
+        # at a corner its width in the photo is its front and its side together
+        yaw, plan = math.radians(abs(cam["yaw"])), float(measure.get("depth_m") or 0) / max(float(measure["width_m"]), 1e-3)
+        measure = dict(measure, slender=measure["slender"] * (math.cos(yaw) + max(0.6, min(1.5, plan)) * math.sin(yaw)))
+    ctx = {"measure": measure, "colours": colours, "photo_facts": pf, "camera": cam, "size": 512,
            "openings3d": openings3d, "boxes": frame_boxes, "side": side if side in ("left", "right") else None, "garages": garages,
            "items": None, "gables": False, "aspect": photo.width / photo.height,
            "bays": bool((((read or {}).get("looks") or {}).get("features") or {}).get("bay_windows", True))}
     form, looks = (read or {}).get("form") or {}, ((read or {}).get("looks") or {}).get("parts") or []
+    if form and not form.get("gables") and STEPPED.search(str((read or {}).get("description") or "")):
+        form["gables"] = "stepped"                     # (not every kind's form asks)
     ctx["walls"] = {f"p{k}": [w for w in (p.get("wall") or form.get("wall"), (looks[k] if k < len(looks) else {}).get("wall")) if w]
                     for k, p in enumerate(p for p in form.get("parts") or [] if isinstance(p, dict))}
+    ctx["counted"] = grid.masses(form)
     drawing = _json(out / f"{stem}.drawing.json")
     if drawing and facts.get("ok") and drawing.get("items"):
         features = ((read or {}).get("looks") or {}).get("features") or {}
@@ -497,12 +526,13 @@ def context(stem: str, out: Path) -> tuple:
             pf["shutters"] = min(1.0, len(drawn) / (2.0 * windows))
         x0, y0, x1, y1 = facts["frame"]
         for b in ctx["blocks"]:                        # its front wall in the building's frame
-            b["at"] = [(b["span"][0] * photo.width - x0) / (x1 - x0), (b["wall"][1] * photo.height - y0) / (y1 - y0),
-                       (b["span"][1] * photo.width - x0) / (x1 - x0), (b["wall"][3] * photo.height - y0) / (y1 - y0)]
+            b["at"] = [((b.get("whole") or b["span"])[0] * photo.width - x0) / (x1 - x0), (b["wall"][1] * photo.height - y0) / (y1 - y0),
+                       ((b.get("whole") or b["span"])[1] * photo.width - x0) / (x1 - x0), (b["wall"][3] * photo.height - y0) / (y1 - y0)]
         same_walls(read, ctx["blocks"], now["items"])
         if len(ctx["blocks"]) == sum(isinstance(p, dict) for p in form.get("parts") or []):
             ctx["stand"] = [b["at"] for b in ctx["blocks"]]     # where the photo has each part's front wall
         ctx["exact"] = massing.colours(np.array(photo), clear, ctx["blocks"], score.boxes_mask(boxes, mask.shape))
+        grid.own_colours(ctx["exact"], ctx["blocks"])
     return ctx, photo, read
 
 
@@ -532,7 +562,7 @@ def same_walls(read: dict, blocks: list, items: list) -> None:
 def as_outlined(state: dict, ctx: dict) -> tuple:
     """(state, ctx) with the building's parts as its blocks are outlined on the photo (`massing`), each with
     its own colours; (None, None) when there are no outlines to use."""
-    from . import massing
+    from . import grid, massing
     form = massing.outlined(state["form"], ctx.get("blocks") or [], ctx["aspect"])
     if form is None:
         return None, None
@@ -540,7 +570,7 @@ def as_outlined(state: dict, ctx: dict) -> tuple:
     return dict(state, form=form), dict(
         ctx, colours=ctx["exact"], spans=[b["at"] for b in ctx["blocks"]], stand=[b["at"] for b in ctx["blocks"]],
         walls={f"p{k}": [dict(w, lab=(ctx["exact"]["parts"].get(k) or {}).get("wall")) for w in walls[f"p{p['from']}"]]
-               for k, p in enumerate(form["parts"]) if walls.get(f"p{p['from']}")})
+               for k, p in enumerate(form["parts"]) if walls.get(f"p{p['from']}")}, counted=grid.masses(form))
 
 
 def has_garages(form: dict) -> bool:
@@ -557,7 +587,22 @@ def has_garages(form: dict) -> bool:
         n(p.get("side_garage_doors")) for p in parts) > 0
 
 
-def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree") -> tuple:
+def absent(check: dict, form: dict, numbers: dict, blocks: list | None) -> list:
+    """The numbers of the form's parts the photo's building does not have: the check says so (`vision.check`,
+    asked twice), and fewer blocks are outlined on the photo than the form has parts; each alone is wrong too
+    often. The smallest parts first, no more of them than there are too many, and never the main one. They are
+    left out where the build matches the photo no worse without them (`refine_one`)."""
+    parts = [p for p in form.get("parts") or [] if isinstance(p, dict)]
+    many = len(parts) - len(blocks or [])
+    if not blocks or many <= 0 or form.get("units"):
+        return []
+    from .compose import _main_index
+    said = {numbers.get(a.get("part")) for a in check.get("parts") or [] if isinstance(a, dict) and a.get("exists") is False}
+    said = [i for i in said if i is not None and i < len(parts) and i != _main_index(parts)]
+    return sorted(sorted(said, key=lambda i: float(parts[i].get("share") or 0))[:many])
+
+
+def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree", asked: tuple | None = None) -> tuple:
     """(build, log entry): the photo-only check (`vision.check`: each of the build's parts as
     the photo shows it, asked of the photo alone) against the build, and each correction its
     answers ask for (`edits.from_check`) kept in turn unless the measures find it CHECK_GAIN
@@ -566,13 +611,11 @@ def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree"
     acting on all of them fixed 7 part-level answers and broke 7 (146 of 185 either way), since
     the model's two readings, where they disagree, are right about as often as wrong; "full" acts
     on all (for a stronger model, or a person's answers: with right answers the check took round
-    3's builds from 144 to 155)."""
+    3's builds from 144 to 155). `asked`: (descriptions, numbers, answers) when they were asked already."""
     from . import edits as E
-    from . import vision
     from .spec import BlueprintError
     from .facade import levels
-    descs, numbers = E.check_parts(cur["bp"], cur["state"])
-    chk = vision.check(vlm, photo, descs)
+    descs, numbers, chk = asked or ask_check(cur, vlm, photo)
     door_levels = levels(cur["bp"], ctx["openings3d"]) if ctx.get("openings3d") else {}
     use = chk if mode == "full" else E.agreed_with_form(chk, cur["state"]["form"], numbers)
     cands = E.from_check(use, cur["state"], cur["bp"], numbers, door_levels)
@@ -775,14 +818,20 @@ def build_of(state: dict, ctx: dict) -> dict:
     return build(bp)
 
 
-def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str = "agree", site: bool = True) -> dict:
-    """The first build of a photo's reading, corrected (see the module docstring), with the ground
-    the photo shows round it (`site`); saved as
-    <stem>/first.* and final.*, and the log as <stem>.refine.json."""
+def ask_check(cur: dict, vlm, photo) -> tuple:
+    """(descriptions of a build's parts, their numbers in the form, the photo-only check's answers about them)."""
+    from . import edits as E
+    from . import vision
+    descs, numbers = E.check_parts(cur["bp"], cur["state"])
+    return descs, numbers, vision.check(vlm, photo, descs)
+
+
+def start_build(stem: str, out: Path, log=print, gone=()) -> tuple:
+    """(build, what was fitted, ctx, photo, state, "read" or "outlined"): a photo's reading (without its parts
+    `gone`) built with its parts as read and as outlined on the photo, the one that matches the photo better."""
     from . import edits as E
     from .spec import BlueprintError
-    t0 = time.time()
-    ctx, photo, read = context(stem, out)
+    ctx, photo, read = context(stem, out, gone)
     start, start2, ctx2 = E.initial(read), *as_outlined(E.initial(read), ctx)
 
     def fitted_build(state, ctx):
@@ -801,10 +850,33 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str
             more = len(start2["form"]["parts"]) > len(start["form"].get("parts") or [])
             if b >= a + (0.01 if more else 0.0):      # (more parts fit any outline better)
                 cur, fitted, ctx, start, shape = cur2, fitted2, ctx2, start2, "outlined"
+    return cur, fitted, ctx, photo, start, shape
+
+
+def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str = "agree", site: bool = True) -> dict:
+    """The first build of a photo's reading, corrected (see the module docstring), with the ground
+    the photo shows round it (`site`); saved as
+    <stem>/first.* and final.*, and the log as <stem>.refine.json."""
+    from . import edits as E
+    from .spec import BlueprintError
+    t0 = time.time()
+    cur, fitted, ctx, photo, start, shape = start_build(stem, out, log)
+    asked, gone = None, []
+    if vlm is not None and check != "off":
+        asked = ask_check(cur, vlm, photo)
+        gone = absent(asked[2], start["form"], asked[1], ctx.get("blocks"))
+    if gone:                                           # built again from the start without them
+        less = start_build(stem, out, log, gone)
+        gain = less[0]["measured"] - cur["measured"] if less[0]["measured"] is not None and cur["measured"] is not None else 0.0
+        log(f"  parts the photo does not have: {[g + 1 for g in gone]}, measured {gain:+.3f} without them")
+        if gain >= 0.0:
+            (cur, fitted, ctx, photo, start, shape), asked = less, None
+        else:
+            gone = []
     first = evaluate(start, ctx)                       # through the same camera, to compare
     hist, no_effect, limits, invalid, kept = [], [], [], [], []
     if vlm is not None and check != "off":
-        cur, entry = check_round(cur, ctx, vlm, photo, log, check)
+        cur, entry = check_round(cur, ctx, vlm, photo, log, check, asked)
         hist.append(entry)
         kept += entry["accepted"]
     tried = set()
@@ -865,7 +937,7 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str
     rec = {"id": stem, "camera": ctx["camera"], "fit": fitted, "shape": shape, "measured": ctx["measure"] is not None,
            "photo_measures": ctx["photo_facts"] is not None,
            "first": {"measured": _scores(first)}, "final": {"measured": _scores(cur), "state": cur["state"]},
-           "outlines_left_out": ctx.get("left_out") or [], "kept": kept, "rounds": hist, "conflicts": {"first": first.get("conflicts") or [],
+           "outlines_left_out": ctx.get("left_out") or [], "parts_left_out": gone, "kept": kept, "rounds": hist, "conflicts": {"first": first.get("conflicts") or [],
                                                        "final": cur.get("conflicts") or []},
            "limits": limits, "no_effect": no_effect, "invalid": invalid, "seconds": round(time.time() - t0, 1)}
     (out / f"{stem}.refine.json").write_text(json.dumps(rec, indent=1, default=str), encoding="utf-8")

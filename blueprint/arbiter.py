@@ -57,6 +57,12 @@ THINGS = (("dormer", "a dormer: an upright window with its own small roof, stand
           ("tower", "a turret, cupola, spire, pinnacle or ornament"),
           ("wall", "a plain window, a wall, a part of the roof or a pipe"), ("other", "something else, or another building"))
 ROOFTOPS = ("chimney", "dormer")
+PLAN = """Imagine looking straight down on the main building in this photo. What shape do its outer walls make on the ground?
+LIST
+Reply with JSON only: {"answer": "WORDS"}"""
+PLANS = (("box", "a rectangle or several rectangles: its walls meet at right angles, also where the photo looks at a corner"),
+         ("wedge", "a wedge, like a slice of cake or an iron: its two long walls run together into one narrow end, far sharper than a right angle"),
+         ("round", "a circle, an oval or another curve"), ("other", "something else, or it cannot be told"))
 MOST = 10                # outlined chimneys and dormers looked at per photo
 
 
@@ -215,12 +221,52 @@ def settle(vlm, photo, facts: dict, read: dict, blocks: list, porches: list, ite
         says = verdict(votes)
         out["porches"].append(dict(p, votes=votes, **{"is": None if says is None and "porch" in votes else says == "porch"}))
     out["rooftop"] = rooftop(vlm, photo, facts["frame"], items)
+    if may_be_wedge(parts) and 0.005 < x0 / photo.width and x1 / photo.width < 0.995:
+        # (walls that run out of the photo only seem to run together)
+        votes = _pick(vlm, photo, PLAN, PLANS)
+        out["plan"] = {"votes": votes, "is": verdict(votes)}
     return out
+
+
+def may_be_wedge(parts: list) -> bool:
+    """Whether to ask for the building's plan: one of three storeys or more under a flat roof (or none seen), read as a box."""
+    from .grid import _number
+    main = max(parts, key=lambda p: _number(p.get("width_m") or p.get("share")) * _number(p.get("storeys")), default={})
+    return _number(main.get("storeys")) >= 3 and str(main.get("roof")) in ("flat", "not_visible", "none") and \
+        str(main.get("shape") or "box") == "box"
 
 
 def without_side(blocks: list, k: int) -> list:
     """The outlined blocks without the k-th, a side wall."""
     return [b for n, b in enumerate(blocks) if n != k]
+
+
+def drop_parts(read: dict, gone) -> list:
+    """A reading's parts without those numbered `gone`, taken out of everything it lists part by part (changed in place)."""
+    form = read["form"]
+    form["parts"] = [p for n, p in enumerate(p for p in form.get("parts") or [] if isinstance(p, dict)) if n not in gone]
+    for of, key in ((read, "roofs"), (read.get("looks") or {}, "parts")):
+        if isinstance(of.get(key), list):
+            of[key] = [v for n, v in enumerate(of[key]) if n not in gone]
+    return form["parts"]
+
+
+def reframed(settled: dict | None, facts: dict) -> dict | None:
+    """The settled answers with their boxes as fractions of the building's frame as it is now, when the cut-out was
+    put right after they were asked (`measure.put_right`)."""
+    a, b = facts.get("frame_first"), facts.get("frame")
+    if not settled or not a or a == b:
+        return settled
+    wide, high = max(1, b[2] - b[0]), max(1, b[3] - b[1])
+
+    def moved(q):
+        return [(q[0] * (a[2] - a[0]) + a[0] - b[0]) / wide, (q[1] * (a[3] - a[1]) + a[1] - b[1]) / high,
+                (q[2] * (a[2] - a[0]) + a[0] - b[0]) / wide, (q[3] * (a[3] - a[1]) + a[1] - b[1]) / high]
+    out = copy.deepcopy(settled)
+    for name in ("rooftop", "porches"):
+        for t in out.get(name) or []:
+            t.update({k: moved(t[k]) for k in ("box", "roof") if isinstance(t.get(k), list) and len(t[k]) == 4})
+    return out
 
 
 def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: list, roofs: list | None = None) -> dict:
@@ -241,10 +287,7 @@ def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: 
         if gone is not None:                           # the form has it as a part too
             if parts[gone].get("part") == "main":
                 parts[1 if gone == 0 else gone - 1]["part"] = "main"
-            parts = form["parts"] = [p for n, p in enumerate(parts) if n != gone]
-            for of, key in ((read, "roofs"), (read.get("looks") or {}, "parts")):      # (listed part by part)
-                if isinstance(of.get(key), list):
-                    of[key] = [v for n, v in enumerate(of[key]) if n != gone]
+            parts = drop_parts(read, (gone,))
     for w in sorted(_measured(settled.get("ways") or [], blocks, parts, roofs), key=lambda w: _wide(blocks, w["block"])):  # the widest last
         if w["block"] >= len(blocks) or w["part"] >= len(parts):
             continue
@@ -255,6 +298,15 @@ def apply(settled: dict | None, read: dict, blocks: list, porches: list, items: 
         if WAYS.get(seen.get("front_top")) != way:
             seen["front_top"] = TOPS[way]
         p["ridge"] = "parallel" if way == "x" else "perpendicular"
+    if (settled.get("plan") or {}).get("is") == "wedge" and parts:
+        from .compose import _main_index
+        parts[_main_index(parts)]["shape"] = "wedge"
+    if any(r.get("other") for r in roofs) and not all(r.get("other") for r in roofs):     # another building before or behind it
+        from .massing import source_of
+        source = source_of(blocks, parts) if parts else []
+        stay = {s for s, r in zip(source, roofs) if not r.get("other")}
+        blocks = [b for b, r in zip(blocks, roofs) if not r.get("other")]
+        drop_parts(read, [k for k in range(len(parts)) if k not in stay])
     if settled.get("rooftop") is not None:             # only the chimneys and dormers that are, and as many built
         items = [i for i in items if i["kind"] not in ROOFTOPS]
         for kind in ROOFTOPS:

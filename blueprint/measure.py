@@ -1,8 +1,9 @@
 """A building's size from its photo, and where its windows and doors are on its walls.
 
 MapAnything (`facebook/map-anything-apache`, Apache 2.0) turns the photo into a 3D point per
-pixel, in metres. The building's points (its pixels from `refine prepare`'s segmentation)
-are levelled and turned so the walls run along the axes; their extent along the front is the
+pixel, in metres. The building's points (its pixels from `refine prepare`'s segmentation, put
+right by how far away they are (`segment.by_distance`): neighbours and haze taken out) are
+levelled and turned so the walls run along the axes; their extent along the front is the
 width, away from it the depth, and upwards the height. Each window and door box the vision
 model found is placed on its wall (`opening_positions`), and the points inside each
 outlined roof say which way it runs (`roof_ways`).
@@ -275,7 +276,8 @@ def roof_ways(view: dict, mask: np.ndarray, up: np.ndarray, blocks: list) -> lis
     """Which way the roof of each outlined block (`massing.settle`) runs, from the points inside its outlined roof
     alone: a surface that slopes up and away from the block's front wall is a slope ("x": the ridge runs along the
     front), one that stands upright is a gable's wall ("z"); None where it is neither clearly. A slope is hardly ever
-    mistaken; an upright surface may also be a parapet or a dormer. [{"way", "slope", "wall", "points"}]."""
+    mistaken; an upright surface may also be a parapet or a dormer.
+    [{"way", "slope", "wall", "points"}]."""
     pts = np.asarray(view["pts"], np.float64)
     h, w = pts.shape[:2]
     n, ok = _wide_normals(pts, np.asarray(mask, bool) & np.asarray(view["mask"], bool), max(2, w // 130))
@@ -346,6 +348,38 @@ def measure_views(views: list, masks: list, openings: list | None = None, blocks
     return rec
 
 
+def put_right(model, work: Path, facts_file: Path, blocks: list, parts: int) -> tuple:
+    """The building's cut-out put right by how far away everything in the whole photo is (`segment.by_distance`),
+    saved in place of the first one (kept as first.png), with its frame; returns its pixels and the numbers of the
+    outlined blocks that are another building."""
+    from PIL import Image
+
+    from . import segment
+    image, lab = (np.array(Image.open(work / f"{n}.png")) for n in ("photo", "labels"))
+    mask, occl = (np.array(Image.open(work / f"{n}.png")) > 127 for n in ("mask", "occluders"))
+    view = reconstruct(model, [work / "photo.png"])[0]
+    dist = np.linalg.norm(np.asarray(view["pts"]) - np.asarray(view["cam2world"])[:3, 3], axis=-1)
+    new, other, before = segment.by_distance(mask, np.isin(lab, segment.BUILDING), dist, view["mask"], blocks, parts)
+    if new.mean() < segment.MIN_SHARE or (new == mask).all():
+        return mask, []
+    occl |= before
+    facts = json.loads(facts_file.read_text(encoding="utf-8"))
+    box = (facts.get("locate") or {}).get("box")
+    if other or (new & ~mask).any():                   # another building than the one the box is around, or more of it
+        walls = [b["wall"] for k, b in enumerate(blocks) if k not in other]
+        box = [1000 * (min if n < 2 else max)(q[n] for q in walls) for n in range(4)]
+    info = {"box": facts["box"], "share": float(new.mean()), **segment.framed(new, occl, box)}
+    facts["frame_first"] = facts["frame"]              # what was asked before this is in its fractions
+    facts.update((k, v) for k, v in info.items() if k != "visible")
+    Image.fromarray((mask * 255).astype(np.uint8)).save(work / "first.png")
+    Image.fromarray((occl * 255).astype(np.uint8)).save(work / "occluders.png")
+    Image.fromarray((new * 255).astype(np.uint8)).save(work / "mask.png")
+    Image.fromarray(np.where(new[..., None], image[..., :3], 255).astype(np.uint8)).save(work / "white.png")
+    (work / "seg.json").write_text(json.dumps({k: facts.get(k) for k in ("box", "frame", "share", "ok", "occluded")}), encoding="utf-8")
+    facts_file.write_text(json.dumps(facts, indent=1), encoding="utf-8")
+    return new, other
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("photos", nargs="+", type=Path, help="photos, or folders of <id>/photo.jpg")
@@ -354,6 +388,7 @@ def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     from PIL import Image
+    from . import segment
     from .massing import settle
     from .refine import photos_of, stem_of
     args.out.mkdir(parents=True, exist_ok=True)
@@ -374,15 +409,28 @@ def main(argv=None) -> int:
     model = load_model()
     for stem, white, a, ok in prepared:
         t = time.time()
+        facts, outlines, read = (args.out / f"{stem}.{n}.json" for n in ("photo", "outlines", "read"))
+        blocks = settle(json.loads(outlines.read_text(encoding="utf-8")).get("blocks"), a) if outlines.is_file() else None
+        other = []
+        if ok and blocks and facts.is_file() and read.is_file():
+            form = json.loads(read.read_text(encoding="utf-8")).get("form") or {}
+            a, other = put_right(model, white.parent, facts, blocks, sum(isinstance(p, dict) for p in form.get("parts") or []))
         views = reconstruct(model, [white])
         h, w = views[0]["pts"].shape[:2]
         mask = np.array(Image.fromarray(a).resize((w, h), Image.NEAREST))
-        facts = args.out / f"{stem}.photo.json"       # `refine prepare`'s window and door boxes
+        # `refine prepare`'s window and door boxes
         openings = json.loads(facts.read_text(encoding="utf-8")).get("openings") if facts.is_file() else None
-        outlines = args.out / f"{stem}.outlines.json"
-        blocks = settle(json.loads(outlines.read_text(encoding="utf-8")).get("blocks"), a) if outlines.is_file() else None
         rec = {"id": stem, "cutout": ok, "mask_share": float(a.mean()), **measure_views(views, [mask], openings, blocks),
                "seconds": round(time.time() - t, 1)}
+        for k in other:
+            rec["roofs"][k]["other"] = True
+        whole = a.copy()                               # its cut-out, with what is hidden of its outlined walls
+        occl = np.array(Image.open(white.parent / "occluders.png")) > 127
+        for k, b in enumerate(blocks or []):
+            if k not in other:
+                y, x = (slice(int(b["wall"][n] * a.shape[n == 0]), int(b["wall"][n + 2] * a.shape[n == 0])) for n in (1, 0))
+                whole[y, x] |= occl[y, x]
+        rec["slender"] = round(segment.slender(whole), 2)
         (args.out / f"{stem}.measure.json").write_text(json.dumps(rec, indent=1), encoding="utf-8")
         print(f"{stem}: {rec['width_m']:.1f} x {rec['depth_m']:.1f} x {rec['height_m']:.1f} m "
               f"(w x d x h), cutout {'yes' if ok else 'no'}", flush=True)

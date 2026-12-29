@@ -52,13 +52,15 @@ def _even(n: int, u: int, w: int) -> list:
 
 
 def _paint(bp: dict, items: list, trim: str | None) -> None:
-    """The supports and railings in the colour most of them have, or the trim's."""
+    """The supports and railings in the colour most of them have (the widest one's, where as many have
+    another), or the trim's."""
     from .materials import TRIMS, match, word_lab
     from .spec import shape_ok
+    items = sorted(items, key=lambda i: i["box"][0] - i["box"][2])
     words = [i["colour"] for i in items if word_lab(i["colour"])] or [trim]
     if not word_lab(str(words[0] or "")):
         return
-    word = max(set(words), key=words.count)
+    word = max(words, key=words.count)
     mats = bp["materials"]
     full = [b for b in TRIMS if shape_ok("stairs_top_north", b)]
     if not any(m.get("open") for m in bp["masses"]):      # (an open frame is made of the same block)
@@ -80,6 +82,33 @@ def _on_span(bp: dict, box: list, spans: list) -> dict | None:
     return {"mass": m, "side": "south", "t0": t[0], "t1": t[1], "j0": j[0], "j1": j[1], "votes": 9}
 
 
+def _arches(m: dict, at: dict, supports: int, like: dict) -> list:
+    """The arches of an arcade cut in a wall, side by side where it is outlined, as many as stand between its `supports`."""
+    u0, u1 = max(1, round(at["t0"])), min(m["w"] - 1, round(at["t1"]))
+    n = max(1, min(supports - 1 if supports > 2 else 1, (u1 - u0 + 1) // 4))
+    if u1 - u0 < 3:
+        return []
+    ends = [u0 + round(k * (u1 - u0 + 1) / n) for k in range(n + 1)]
+    high = max(3, min(wall_rows(m) - 1 - like["y"], round(at["j1"]) - like["y"]))
+    return [dict(like, mass=m["id"], u=a, w=b - a - 1, h=high) for a, b in zip(ends, ends[1:])]
+
+
+def _portico(bp: dict, m: dict, u0: int, u1: int, supports: int) -> None:
+    """A part's portico as wide as it is outlined, where it is outlined; over about all of a gable end, all of it: the
+    gable is its pediment."""
+    if m["roof"]["type"] == "gable" and m["roof"].get("ridge") == "z" and u1 - u0 >= 0.8 * m["w"]:
+        u0, u1 = 0, m["w"]
+    if u1 - u0 < 5:
+        return
+    for k, f in enumerate(bp["features"]):
+        # (another porch, off to a side, is not it)
+        if f["kind"] == "portico" and f.get("mass") == m["id"] and f.get("side", "south") == "south" \
+                and min(u1, f["u"] + f["w"]) - max(u0, f["u"]) >= 0.5 * min(u1 - u0, f["w"]):
+            n = supports if supports >= 2 else int(f.get("columns") or 2)
+            n = max(2, min(n, (u1 - u0 + 1) // 2))
+            bp["features"][k] = dict(f, u=u0, w=u1 - u0, columns=n, thick=f.get("thick", 1) if u1 - u0 >= 4 * n - 2 else 1)
+
+
 def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None = None,
         trim: str | None = None) -> list:
     """The outlined porches and balconies on a blueprint (changed in place), its typical ones taken off the
@@ -88,6 +117,8 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
     when they are outlined: a porch then stands on the wall it is outlined on, whatever the camera says. Returns what was placed, in words."""
     land = lander(bp, b, cam)
     new, notes, used, one = [], [], [], {}
+    held_by = {tuple(i["box"]): i["supports"] for i in items}
+    side_by = lambda a, q: a is not q and a["side"] == q["side"] == "south"      # noqa: E731
     spots = []
     for i in sorted(items, key=lambda i: i["box"][0] - i["box"][2]):
         at = land(i["box"])
@@ -95,7 +126,7 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
             at = _on_span(bp, i["box"], spans) or at
         if at is None or at["votes"] < 3:
             continue
-        spots.append((i, at))
+        mine = [(i, at)]
         if i["what"] != "balcony" and at["side"] == "south":      # one porch along several parts' fronts
             ray, m = _rays([i["box"]], b, cam)[0], at["mass"]
             for q in bp["masses"]:
@@ -104,10 +135,19 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
                     continue
                 more = on_wall(ray, q, "south")
                 if more and more["t1"] - more["t0"] >= max(4, 0.4 * q["w"]):
-                    spots.append((dict(i, supports=max(2, round(i["supports"] * (more["t1"] - more["t0"]) / max(
+                    mine.append((dict(i, supports=max(2, round(i["supports"] * (more["t1"] - more["t0"]) / max(
                         1.0, at["t1"] - at["t0"] + more["t1"] - more["t0"])))), more))
+        # (a gable's or a bay's wall just before a wider part's: the porch runs along that part)
+        spots += [(k, a) for k, a in mine if not any(q["mass"]["w"] > a["mass"]["w"] and q["mass"]["x"] <= a["mass"]["x"] and
+                  a["mass"]["x"] + a["mass"]["w"] <= q["mass"]["x"] + q["mass"]["w"] for _, q in mine if side_by(a, q))]
+    typical = [o for o in bp["openings"] if o["kind"] == "arch" and o["side"] == "south" and o["y"] <= 2]
+    cut = []                                           # an arcade in the wall itself: its arches where they are outlined
     for i, at in spots:
         m, side = at["mass"], at["side"]
+        if typical and side == "south" and i["held"] == "arches" and i["what"] != "balcony" and m.get("shape", "box") == "box":
+            cut += _arches(m, at, i["supports"], typical[0])
+            used.append(m["id"])
+            continue
         if m.get("shape", "box") != "box" or m["roof"]["type"] == "pagoda":
             continue
         length, rows = (m["w"] if side == "south" else m["d"]), wall_rows(m)
@@ -138,6 +178,8 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
         else:
             grand = any(f["kind"] == "portico" and f.get("mass") == m["id"] for f in bp["features"])
             r = m.get("recess")
+            if grand and side == "south" and i["roofed"] and i["held"] == "columns":
+                _portico(bp, m, u0, u1, i["supports"])
             if grand or not i["roofed"] or side == "south" and r and r["u"] < u1 and u0 < r["u"] + r["w"]:
                 used.append(m["id"])
                 continue
@@ -153,15 +195,26 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
             else:
                 high = max(3, min(rows - 1, round(at["j1"]) - (depth + 1) // 2, first + 2))
                 one.setdefault(tuple(i["box"]), []).append(len(new))
-                new.append(dict(base, kind="porch", depth=depth, height=int(high), deck=i["what"] in ("porch", "veranda"),
+                new.append(dict(base, kind="porch", box=tuple(i["box"]), depth=depth, height=int(high), deck=i["what"] in ("porch", "veranda"),
                                 railing=i["rail"] != "none", support=held, posts=posts, wrap=False))
         used.append(m["id"])
         notes.append(f"{i['what']} on {m['id']}'s {side} wall, {i['held']}")
+    if cut:
+        bp["openings"] = [o for o in bp["openings"] if not (o["side"] == "south" and any(
+            a["mass"] == o["mass"] and (o in typical or o["u"] < a["u"] + a["w"] and a["u"] < o["u"] + o["w"]) for a in cut))] + cut
     by_id = {m["id"]: m for m in bp["masses"]}
     for ks in one.values():                            # one porch along several parts has one roof
         level = float(np.median([by_id[new[k]["mass"]]["y"] + new[k]["height"] for k in ks for _ in range(new[k]["w"])]))
+        if len(ks) > 1 and all(new[k]["side"] == "south" and new[k].get("support") for k in ks):      # and one row of posts
+            at = lambda k: by_id[new[k]["mass"]]["x"] + new[k]["u"]      # noqa: E731
+            lo, hi = min(map(at, ks)), max(at(k) + new[k]["w"] for k in ks)
+            row = _even(max(2, held_by[tuple(new[ks[0]]["box"])]), lo, hi - lo)
+            for k in ks:
+                x = by_id[new[k]["mass"]]["x"]
+                new[k]["posts"] = [p - x for p in row if at(k) <= p < at(k) + new[k]["w"]] or [new[k]["u"]]
         for k in ks:
             m = by_id[new[k]["mass"]]
+            new[k].pop("box", None)
             new[k]["height"] = int(max(3, min(wall_rows(m) - 1, round(level) - m["y"])))
     ground, high = [f for f in new if f["kind"] != "balcony"], [f for f in new if f["kind"] == "balcony"]
     drop = set()

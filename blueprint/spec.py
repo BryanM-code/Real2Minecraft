@@ -21,7 +21,8 @@ at the bottom are the base material (a number, or one per side); `lower_wall` {"
 "block"} makes the wall below a row another block (a brick ground floor under siding). An
 `open` mass has posts instead of walls, every `bay` blocks, and with `rail` a railing between
 them on every floor. `shape` rounds it off (`SHAPES`; a `bowed` one's front curves out, its
-corners `bow` blocks behind its middle), `taper` leans its walls in by that many blocks, and
+corners `bow` blocks behind its middle; a `wedge` runs from its full width at the back to
+`prow` blocks at its front), `taper` leans its walls in by that many blocks, and
 `jetty` steps its upper storeys out, and `recess` sets part of its ground floor's front back
 under the storey above, on posts. Its roof starts on the row above the walls: `ROOF_TYPES`,
 with `clip` (a gable's ends hipped over its top rows), `deck` (a hip cut flat below its peak),
@@ -58,7 +59,7 @@ ROOF_TYPES = ("gable", "hip", "shed", "flat", "pyramid", "cross_gable", "mansard
               "spire", "cone", "dome", "pagoda", "barrel", "butterfly")
 DOME_PROFILES = ("round", "onion", "pointed")
 PITCHES = (0.25, 0.5, 0.75, 1.0, 2.0, 3.0)  # rise per block of run: 14, 27, 37, 45, 63, 72 degrees
-SHAPES = ("box", "round", "octagon", "bowed")         # bowed: a box whose front curves out
+SHAPES = ("box", "round", "octagon", "bowed", "wedge")     # bowed: a box whose front curves out
 DECOR = ("half_timber", "quoins", "bands", "pilasters", "buttresses", "curtain", "vigas", "cornice")
 WINDOW_STYLES = ("rect", "arched", "lancet")
 OPENING_KINDS = ("window", "door", "garage", "panel", "arch", "round")
@@ -110,6 +111,7 @@ MASS_DEFAULTS = {"y": 0, "storeys": 1, "storey_h": 5, "plinth": 0, "corner_trim"
                  "lower_wall": None,       # {"rows", "block"}: the wall below that row in another block
                  "taper": 0,               # the walls stand this many blocks further in at their top than at their foot
                  "bow": 0,                 # a bowed mass's corners stand this many blocks behind its middle
+                 "prow": 3,                # a wedge's width at its front end
                  "jetty": 0,               # each storey over the first stands out this many blocks further
                  "recess": None,           # {"u", "w", "d", "h", "posts"}: the front wall's lowest `h` rows set back
                                            # `d` blocks from `u` for `w`, posts at the front at those `u`s
@@ -278,6 +280,8 @@ def load(src) -> dict:
             errors.append(f"{where}.taper: at least 3 blocks must be left at the top, got {m['taper']!r}")
         if not 0 <= int(m["bow"]) <= m["d"] - 3:
             errors.append(f"{where}.bow: 0 to {m['d'] - 3} blocks, got {m['bow']!r}")
+        if m["shape"] == "wedge" and not (isinstance(m["prow"], int) and 1 <= m["prow"] <= m["w"] and roof["type"] == "flat"):
+            errors.append(f"{where}: a wedge has a prow of 1 to {m['w']} blocks and a flat roof, got {m['prow']!r}, {roof['type']!r}")
         if roof["profile"] not in DOME_PROFILES:
             errors.append(f"{where}.roof.profile: one of {DOME_PROFILES}, got {roof['profile']!r}")
         if int(roof["clip"]) < 0 or int(roof["deck"]) < 0 or int(roof["gablet"]) < 0:

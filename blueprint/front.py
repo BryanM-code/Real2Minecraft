@@ -112,11 +112,13 @@ def add_gables(bp: dict, items: list, cam: dict) -> tuple:
     return load(bp), added
 
 
-def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | None = None, spans: list | None = None) -> tuple:
+def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | None = None, spans: list | None = None,
+            counted: tuple = ()) -> tuple:
     """(blueprint, notes): the drawing's walls, porches, shutters, bays, chimneys and dormers on a
     build whose windows and doors are placed. `bays`: whether the reading says the building has bay
     windows (an outline alone is often a plain window); `words`: {mass id: [its wall as each reading
-    has it]}, for the shade; `spans`: the front walls as outlined (`facade.aligned`)."""
+    has it]}, for the shade; `spans`: the front walls as outlined (`facade.aligned`);
+    `counted`: the masses whose windows the photo's own pattern gave (`grid`)."""
     from .build import build
     bp = load(copy.deepcopy(bp))
     b = build(bp)
@@ -134,12 +136,16 @@ def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | N
     of = lambda kind: [i for i in found if i["kind"] == kind]      # noqa: E731
     white = max((i["lab"][0] for i in items if i.get("lab") and "white" in str(i.get("colour"))
                  and i["kind"] in ("post", "wall", "shutter")), default=None)
-    _walls(bp, of("wall"), words or {}, white)
+    _walls(bp, of("wall"), words or {}, white, counted)
     _porches(bp, of("porch_roof"), of("post"), any(i["kind"] == "railing" for i in items), notes)
     _shutters(bp, items, of("shutter"))
     _bays(bp, of("bay") if bays else [])
     if any(i.get("sure") for i in items):
-        _roof_items(bp, b, cam, items, move)
+        if any(f["kind"] in ("chimney", "dormer") for f in bp["features"]):      # (the bare roof: these stand in it)
+            bare = build(dict(bp, features=[f for f in bp["features"] if f["kind"] not in ("chimney", "dormer")]))
+        else:
+            bare = b
+        _roof_items(bp, b, cam, items, move, bare)
     else:
         _on_roof(bp, b, cam, items)
     return load(bp), notes
@@ -193,6 +199,15 @@ def _one(a: dict, b: dict) -> bool:
         {k: a.get(k) for k in ("material", "colour")}, {k: b.get(k) for k in ("material", "colour")})
 
 
+SHADE = 18.0               # a wall darker than this in the photo (L) is in deep shade: no colour shows
+
+
+def _shaded(i: dict, main: dict) -> bool:
+    """Whether an outline is a wall in deep shade next to a much lighter one, of the same material: its colour can't be told."""
+    li, lm = i.get("lab"), main.get("lab")
+    return bool(li and lm and li[0] < SHADE and lm[0] > li[0] + 25)
+
+
 def _said(item: dict) -> bool:
     """Whether an outline's label gives its wall a colour: "brick" or "wood siding" for one says nothing."""
     from .drawing import MATERIALS, word_of
@@ -200,7 +215,7 @@ def _said(item: dict) -> bool:
     return bool(word) and word_of(word, MATERIALS) is None
 
 
-def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
+def _walls(bp: dict, drawn: list, words: dict, white: float | None, counted: tuple = ()) -> None:
     """Each front wall painted as drawn: its own block, then the outlines of other materials or
     colours over it, the biggest first, their edges on the wall's ends and storey lines where near;
     the painted wall is given back as panels. A ground floor read as one other material stands
@@ -236,7 +251,7 @@ def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
             main["lab"] = own                          # the part's plain wall, its windows left out
         if read and main.get("lab"):                   # its readings agree on what it is: its shade from its own pixels
             wall = _block([*read, main], main, white, wall)
-            if whole and main is not whole and whole["mass"]["id"] in walls and _one(main, whole):
+            if whole and main is not whole and whole["mass"]["id"] in walls and (_one(main, whole) or _shaded(main, whole)):
                 wall = walls[whole["mass"]["id"]]
             before = (m.get("materials") or {}).get("wall") or bp["materials"].get("wall")
             m["materials"] = dict(m.get("materials") or {}, wall=wall)
@@ -260,22 +275,29 @@ def _walls(bp: dict, drawn: list, words: dict, white: float | None) -> None:
         for i in sorted(mine, key=lambda i: (i.get("part") == "patch", -(i["t1"] - i["t0"]) * (i["j1"] - i["j0"]))):
             t0, t1 = round(_near(i["t0"], (0, w))), round(_near(i["t1"], (0, w)))
             j0, j1 = round(_near(max(0.0, i["j0"]), lines)), round(_near(min(float(rows), i["j1"]), lines))
-            if t1 - t0 < 2 or j1 - j0 < 2:
-                continue
+            if t1 - t0 < 2 or j1 - j0 < 2 or m["id"] in counted and t1 - t0 < 0.8 * w:
+                continue                               # (a counted wall is one pattern from side to side)
             # (a stretch of what the part is said to be, and no colour given: its shade is the light's)
             plain = i.get("part") != "patch" and not _said(i) and any(
                 isinstance(r, dict) and r.get("material") == i.get("material") for r in words.get(m["id"]) or [])
-            block = wall if plain or not other and _one(i, main) else walls[whole["mass"]["id"]] if whole and whole["mass"]["id"] in walls \
+            block = wall if plain or i.get("part") != "patch" and _shaded(i, whole or main) or not other and _one(i, main) else walls[whole["mass"]["id"]] if whole and whole["mass"]["id"] in walls \
                 and _one(i, whole) else _block([i], i, white, wall)
             if math.dist(block_lab(block), block_lab(wall)) < 9.0:
                 block = wall
             grid[j0:j1, t0:t1] = block
+            if plain and low and i is not main and j1 <= 1.4 * low["rows"]:      # the ground floor, read as another wall
+                near = min((wall, low["block"], _block([i], i, white, wall)),
+                           key=lambda q: math.dist(block_lab(q), i["lab"]) if i.get("lab") else q != low["block"])
+                grid[j0:min(j1, low["rows"]), t0:t1] = near
             painted = True
         if not painted:
             continue
         # one block all along the ground floor is the part's own lower wall, on its other sides too
         n = next((f for f in m["floors"] if f > 2), 0)
         full = n and len(set(grid[:n].ravel())) == 1 and grid[0, 0] != wall
+        if not full and grid[0, 0] != wall:            # or up to where it ends all along the front
+            n = next((j for j in range(rows) if (grid[j] != grid[0, 0]).any()), rows)
+            full = 3 <= n <= 0.85 * rows
         m["lower_wall"] = {"rows": int(n), "block": str(grid[0, 0])} if full else None
         base = np.full((rows, w), wall, object)
         if full:
@@ -413,7 +435,7 @@ def _shutters(bp: dict, items: list, drawn: list) -> None:
     if seen:
         words = [i["colour"] for i in seen if i.get("colour")]
         labs = [i["lab"] for i in seen if i.get("lab")]
-        word, lab = max(set(words), key=words.count) if words else None, np.median(np.array(labs), 0) if labs else None
+        word, lab = max(words, key=words.count) if words else None, np.median(np.array(labs), 0) if labs else None
         if lab is not None and (word is None and lab[0] < 32 and math.hypot(*lab[1:]) < 16 or lab[0] < 27):
             word = "black"                             # dark ones look bluish under the sky
         bp["materials"]["shutter"] = match(SHUTTERS, word, None if lab is None or word == "black" else tuple(lab))
@@ -450,10 +472,10 @@ def _roof_height(b: dict, m: dict, x: int, back: int) -> int:
     return int(rows[-1]) + 1 + y0 if len(rows) else m["y"] + wall_rows(m) + 1
 
 
-def _roof_items(bp: dict, b: dict, cam: dict, items: list, move) -> None:
+def _roof_items(bp: dict, b: dict, cam: dict, items: list, move, bare: dict) -> None:
     """The chimneys and dormers looked at close up (`arbiter.rooftop`), instead of compose's: each on the part it stands
     on, at its place along that part's front; a chimney at the ridge, as high as drawn, a dormer on a slope that faces
-    the front."""
+    the front. `bare`: the build without any."""
     masses = [m for m in _boxes(bp) if m["w"] >= 5]
 
     def spot(i, back, ok):
@@ -486,7 +508,7 @@ def _roof_items(bp: dict, b: dict, cam: dict, items: list, move) -> None:
                 w = 3 if x1 - x0 >= 3.5 and m["w"] >= 12 else 2
                 x = max(m["x"], min(m["x"] + m["w"] - w, int(round((x0 + x1 - w) / 2))))
                 z = m["z"] + m["d"] // 2 - 1
-                roof = max(_roof_height(b, m, x + k, m["d"] // 2) for k in range(w))
+                roof = max(_roof_height(bare, m, x + k, m["d"] // 2) for k in range(w))
                 if not any(abs(f["x"] - x) <= w and abs(f["z"] - z) <= 2 for f in new):
                     new.append({"kind": "chimney", "x": x, "z": z, "w": w, "d": 2, "top": roof + int(np.clip(round(top - roof), 2, 6))})
                 continue
