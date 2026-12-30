@@ -315,11 +315,60 @@ def roof_ways(view: dict, mask: np.ndarray, up: np.ndarray, blocks: list) -> lis
     return out
 
 
-def measure_views(views: list, masks: list, openings: list | None = None, blocks: list | None = None) -> dict:
+def fronts(view: dict, mask: np.ndarray, R: np.ndarray, front: int, blocks: list, openings: list | None = None,
+           items: list | None = None) -> tuple:
+    """Where the front wall of each outlined block (`massing.settle`) stands on the ground, and of what stands before it (its
+    "ahead"), in metres from the camera: [{"at": how far towards it (0: beside it), "from", "to": along the front from left to
+    right, "low", "high": the heights it reaches, "ahead": [...]}], None for one too little shows of. And where each of the photo's `openings` and of its drawn `items` is: [{"at", "x", "deep",
+    "wide": how far it reaches towards the camera and along the front, "low", "high"}]. From the points on surfaces that face the camera's side, inside the block's outlined wall alone (its upper
+    storeys where a lower one stands before it)."""
+    pts = np.asarray(view["pts"], np.float64)
+    h, w = pts.shape[:2]
+    n, ok = _wide_normals(pts, np.asarray(mask, bool) & np.asarray(view["mask"], bool), max(2, w // 200))
+    cam = np.asarray(view["cam2world"])[:3, 3]
+    side = R[2 if front == 0 else 0]                   # the axis the front looks along
+    side = side if (cam - np.median(pts[np.asarray(mask, bool)], 0)) @ side > 0 else -side
+    across = R[front] if np.asarray(view["cam2world"])[:3, 0] @ R[front] > 0 else -R[front]
+    faces, far, along, up = np.abs(n @ side) > 0.8, (pts - cam) @ side, (pts - cam) @ across, (pts - cam) @ R[1]
+
+    def line(box):
+        x0, y0, x1, y1 = box
+        win = slice(int(y0 * h), int(y1 * h) + 1), slice(int((x0 + 0.05 * (x1 - x0)) * w), int((x1 - 0.05 * (x1 - x0)) * w) + 1)
+        on = ok[win] & faces[win]
+        v, u, y = far[win][on], along[win][on], up[win][on]
+        if len(v) < 40:
+            return None
+        hist, edge = np.histogram(v, bins=max(5, int(np.ptp(v) / 0.4)))       # the plane most of it stands in
+        k = int(hist.argmax())
+        plane = (v >= edge[k] - 0.3) & (v <= edge[k + 1] + 0.3)
+        return {"at": round(float(np.median(v[plane])), 2), "from": round(float(np.quantile(u[plane], 0.01)), 2),
+                "to": round(float(np.quantile(u[plane], 0.99)), 2), "low": round(float(np.quantile(y[plane], 0.01)), 2),
+                "high": round(float(np.quantile(y[plane], 0.99)), 2)}
+    out = []
+    for b in blocks:
+        before = b.get("ahead") or []
+        x0, y0, x1, y1 = b["span"][0], b["wall"][1], b["span"][1], b["wall"][3]
+        this = line((x0, y0, x1, min([y1, *(q["top"][1] for q in before)])))
+        out.append(dict(this, ahead=[line(q["wall"]) for q in before]) if this else None)
+    seen = np.asarray(mask, bool) & np.asarray(view["mask"], bool)
+
+    def spot(x0, y0, x1, y1):
+        win = slice(int(y0 * h), int(y1 * h) + 1), slice(int(x0 * w), int(x1 * w) + 1)
+        v, u, y = far[win][seen[win]], along[win][seen[win]], up[win][seen[win]]
+        if len(v) < 6:
+            return None
+        (v0, v2), (u0, u2), (y0, y2) = (np.quantile(q, (0.1, 0.9)) for q in (v, u, y))
+        return {k: round(float(q), 2) for k, q in (("at", np.median(v)), ("x", np.median(u)), ("deep", v2 - v0), ("wide", u2 - u0),
+                                                    ("low", y0 - 0.1 * (y2 - y0)), ("high", y2 + 0.1 * (y2 - y0)))}
+    return out, [spot(*(v / 1000.0 for v in o["box"])) for o in openings or []], [spot(*i["box"]) for i in items or []]
+
+
+def measure_views(views: list, masks: list, openings: list | None = None, blocks: list | None = None,
+                  items: list | None = None) -> dict:
     """Width / depth / height (reconstruction units: metres without hints) of the masked
     points, the facade being the wall axis that faces the first camera; with `openings` (the
     photo's boxes) also where each is on the building (`opening_positions`), with `blocks` (its
-    outlined blocks) which way their roofs run (`roof_ways`)."""
+    outlined blocks) which way their roofs run (`roof_ways`) and how far forward their walls stand (`fronts`)."""
     P, N = fused_points(views, masks)
     R, levelling_deg, wall_share = level_frame(views, N)
     q = P @ R.T
@@ -345,6 +394,7 @@ def measure_views(views: list, masks: list, openings: list | None = None, blocks
         rec["openings"] = opening_positions(views[0], np.asarray(masks[0], bool), R, openings)
     if blocks:
         rec["roofs"] = roof_ways(views[0], np.asarray(masks[0], bool), R[1], blocks)
+        rec["fronts"], rec["spots"], rec["items"] = fronts(views[0], np.asarray(masks[0], bool), R, front, blocks, openings, items)
     return rec
 
 
@@ -420,7 +470,9 @@ def main(argv=None) -> int:
         mask = np.array(Image.fromarray(a).resize((w, h), Image.NEAREST))
         # `refine prepare`'s window and door boxes
         openings = json.loads(facts.read_text(encoding="utf-8")).get("openings") if facts.is_file() else None
-        rec = {"id": stem, "cutout": ok, "mask_share": float(a.mean()), **measure_views(views, [mask], openings, blocks),
+        drawn = args.out / f"{stem}.drawing.json"
+        items = (json.loads(drawn.read_text(encoding="utf-8")).get("items") if drawn.is_file() else None) or None
+        rec = {"id": stem, "cutout": ok, "mask_share": float(a.mean()), **measure_views(views, [mask], openings, blocks, items),
                "seconds": round(time.time() - t, 1)}
         for k in other:
             rec["roofs"][k]["other"] = True

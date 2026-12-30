@@ -22,6 +22,7 @@ from .facade import _on_plane, _rays, aligned, lander, on_wall
 from .spec import PITCHES, load, material_index, wall_rows
 
 NOT_WALLS = ("dormer", "column", "pillar", "chimney", "railing", "retaining", "balustrade", "porch wall")  # outlined as walls, they stand off the wall
+PIPE = 0.55                  # blocks: a chimney drawn thinner than this is a vent pipe
 SNAP = 1.6                   # blocks: an edge this near the wall's end or a storey's line is on it
 
 
@@ -113,12 +114,14 @@ def add_gables(bp: dict, items: list, cam: dict) -> tuple:
 
 
 def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | None = None, spans: list | None = None,
-            counted: tuple = ()) -> tuple:
+            counted: tuple = (), fronts: list | None = None) -> tuple:
     """(blueprint, notes): the drawing's walls, porches, shutters, bays, chimneys and dormers on a
     build whose windows and doors are placed. `bays`: whether the reading says the building has bay
     windows (an outline alone is often a plain window); `words`: {mass id: [its wall as each reading
     has it]}, for the shade; `spans`: the front walls as outlined (`facade.aligned`);
-    `counted`: the masses whose windows the photo's own pattern gave (`grid`)."""
+    `counted`: the masses whose windows the photo's own pattern gave (`grid`); `fronts`: where the walls stand, for a build
+    whose blocks stand as they were measured in 3D (`plan3d`: its porches are built from that)."""
+    from . import plan3d
     from .build import build
     bp = load(copy.deepcopy(bp))
     b = build(bp)
@@ -129,7 +132,11 @@ def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | N
             continue
         if i["kind"] == "porch_roof" and any(_same(i["box"], g) for g in gables):
             continue                                   # one outline called both: the gable
-        if i["kind"] in ("wall", "post", "porch_roof", "shutter", "bay", "dormer"):
+        if fronts and i["kind"] in ("wall", "shutter"):
+            at = plan3d.item(bp, i, fronts)
+            if at:
+                found.append(dict(i, **at))
+        elif not fronts and i["kind"] in ("wall", "post", "porch_roof", "shutter", "bay", "dormer"):
             at = land(move(i["box"]) if i["kind"] in ("wall", "shutter") else i["box"])      # (a porch runs past its wall)
             if at and at["side"] == "south":
                 found.append(dict(i, **at))
@@ -139,7 +146,8 @@ def draw_on(bp: dict, items: list, cam: dict, bays: bool = True, words: dict | N
     _walls(bp, of("wall"), words or {}, white, counted)
     _porches(bp, of("porch_roof"), of("post"), any(i["kind"] == "railing" for i in items), notes)
     _shutters(bp, items, of("shutter"))
-    _bays(bp, of("bay") if bays else [])
+    if not fronts:
+        _bays(bp, of("bay") if bays else [])
     if any(i.get("sure") for i in items):
         if any(f["kind"] in ("chimney", "dormer") for f in bp["features"]):      # (the bare roof: these stand in it)
             bare = build(dict(bp, features=[f for f in bp["features"] if f["kind"] not in ("chimney", "dormer")]))
@@ -498,13 +506,16 @@ def _roof_items(bp: dict, b: dict, cam: dict, items: list, move, bare: dict) -> 
         drawn = sorted((i for i in items if i["kind"] == kind), key=lambda i: i["box"][0])
         if not drawn:
             continue
-        new = []
+        new, thin = [], []
         for i in drawn:
             if kind == "chimney":
                 at = spot(i, lambda m: m["d"] // 2, lambda m: True)
                 if at is None:
                     continue
                 m, x0, x1, top = at
+                if x1 - x0 < PIPE:
+                    thin.append(i)
+                    continue
                 w = 3 if x1 - x0 >= 3.5 and m["w"] >= 12 else 2
                 x = max(m["x"], min(m["x"] + m["w"] - w, int(round((x0 + x1 - w) / 2))))
                 z = m["z"] + m["d"] // 2 - 1
@@ -521,7 +532,7 @@ def _roof_items(bp: dict, b: dict, cam: dict, items: list, move, bare: dict) -> 
             u = max(1, min(m["w"] - w - 1, int(round((x0 + x1 - w) / 2 - m["x"]))))
             if not any(f["mass"] == m["id"] and u < f["u"] + f["w"] + 2 for f in new):
                 new.append({"kind": "dormer", "mass": m["id"], "side": "south", "u": u, "w": w, "h": 2})
-        if new:
+        if new or thin:
             bp["features"] = [f for f in bp["features"] if f["kind"] != kind] + new
 
 

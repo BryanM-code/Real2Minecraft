@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 
 from .build import BACK, LEFT, OUT, RIGHT, Canvas, _empty, _stands_out, footprint, local, perimeter, \
-    wall_block, _along
+    wall_block, wings_middle, _along
 from .spec import mass_bounds, wall_length, wall_rows
 
 
@@ -279,6 +279,11 @@ def decor(cv: Canvas, m: dict, mats: dict) -> None:
                 cv.put(p, "full", mats["trim"], owner, label="trim")
             elif dec == "pilasters" and plain and not corner and t % 4 == 2 and 1 < t < length - 2:
                 cv.put(p, "full", mats["trim"], owner, label="trim")
+            elif dec == "floor_lines" and plain:            # glass with a line at every floor, and plain bands at its `belts`
+                belt, line = j in (m.get("belts") or ()), j % int(m["storey_h"]) == 0
+                own = [q for q in m.get("panes") or [] if q[0] <= j][-1:]
+                block = mats["wall_base"] if belt else own[0][1][j % len(own[0][1])] if own else mats["trim"] if line else mats["window"]
+                cv.put(p, "full", block, owner, label="trim" if belt or line else "window")
             elif dec == "curtain" and plain and not corner:
                 if t % 4 == 0 or j in floors:
                     cv.put(p, "full", mats["trim"], owner, label="trim")
@@ -303,6 +308,8 @@ def decor(cv: Canvas, m: dict, mats: dict) -> None:
 def portico(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     """Columns standing out from a wall on a raised floor, an entablature, and a triangular
     pediment (or a flat top). `thick` 2: columns two blocks wide and deep."""
+    if f.get("grand"):
+        return _monument("portico")(cv, m, f, mats, pieces, floor)
     side, u, w, D = f["side"], f["u"], f["w"], int(f["depth"])
     mid = m["id"]
     owner = ("portico", mid)
@@ -345,6 +352,8 @@ def porch(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor, wrapping: boo
     """A deck along a wall with posts, a railing and a lean-to roof; `wrap` carries it round
     the right-hand corner. Without its `deck` a lean-to roof over the ground, on thick posts at
     the `posts` it lists (none: a roof held by the wall alone)."""
+    if f.get("gable"):
+        return _gabled(cv, m, f, mats)
     side, u, w, D, H = f["side"], f["u"], f["w"], int(f["depth"]), int(f["height"])
     mid = m["id"]
     owner = ("porch", mid)
@@ -379,6 +388,48 @@ def porch(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor, wrapping: boo
         ww = min(wall_length(m, to), w)
         u2 = 0 if to == RIGHT[side] else wall_length(m, to) - ww       # starting at the front corner
         porch(cv, m, dict(f, side=to, u=u2, w=ww, wrap=False), mats, pieces, floor, wrapping=True)
+
+
+def _gabled(cv: Canvas, m: dict, f: dict, mats: dict) -> None:
+    """A deep porch under a gable that faces out: pillars `thick` blocks wide (a foot of the base's stone) at the `posts` along its
+    front, a beam on them with an arch from one to the next and back to the wall, and a roof that runs from the wall to the gable."""
+    side, u, w, D, H, thick = f["side"], f["u"], f["w"], int(f["depth"]), int(f["height"]), max(1, int(f["thick"]))
+    owner, can = ("porch", m["id"]), lambda c: c is None or c[2][0] in ("site", "plant", "porch")      # noqa: E731
+    posts = sorted(f["posts"] if f["posts"] is not None else (u, u + w - thick))
+    wide = [set(range(p, p + thick)) for p in posts]
+    foot, pillar = max(1, H // 4), mats["column"]
+    if f["deck"]:
+        for t in range(u, u + w):
+            for o in range(1, D + 1):
+                cv.put(local(m, side, t, 0, o), "full", mats["floor"], owner, can)
+    for on in wide:
+        for t in on:
+            for o in range(D - thick + 1, D + 1):
+                for j in range(1 if f["deck"] else 0, H):
+                    cv.put(local(m, side, t, j, o), "full", mats["wall_base"] if j < foot and thick > 1 else pillar, owner, can)
+    for t in range(u, u + w):                          # the beam along the front, and the arches' shoulders under it
+        for o in range(D - thick + 1, D + 1):
+            cv.put(local(m, side, t, H - 1, o), "full", mats["wall"], owner, can)
+    for a, c in zip(wide, wide[1:]):
+        if min(c) - max(a) > 4 and H >= 5:
+            cv.put(local(m, side, max(a) + 1, H - 2, D), "stairs_top_" + LEFT[side], mats["wall"], owner, can)
+            cv.put(local(m, side, min(c) - 1, H - 2, D), "stairs_top_" + RIGHT[side], mats["wall"], owner, can)
+    for t in (u, u + w - 1):                           # back to the wall along both sides
+        for o in range(1, D - thick + 1):
+            cv.put(local(m, side, t, H - 1, o), "full", mats["wall"], owner, can)
+    if f["railing"]:
+        railing, rail = _rail(f, mats)
+        for t in range(u, u + w):
+            if railing and not any(t in on for on in wide) and abs(t - (u + (w - 1) / 2)) > 1.5:
+                cv.put(local(m, side, t, 1 if f["deck"] else 0, D), railing, rail, owner, can)
+    for t in range(u - 1, u + w + 1):                  # the roof: half a block up every block in, its ridge running out from the wall
+        k = min(t - u + 1, u + w - t)
+        y, shape = H + k // 2, "slab_bottom" if k % 2 == 0 else "slab_top"
+        for o in range(0, D + 2):
+            cv.put(local(m, side, t, y, o), shape, mats["roof_edge"] if o == D + 1 else mats["roof"], owner, can)
+        for j in range(H, y + (k % 2)):                # the gable's wall
+            if u <= t < u + w and j < y:
+                cv.put(local(m, side, t, j, D), "full", mats["wall"], owner, can)
 
 
 def veranda(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
@@ -462,6 +513,8 @@ def steps(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     """A flight of `rise` steps up to row `top` (the row a raised door stands on) across `w`
     blocks of a wall: each step a block further out and a row lower, solid under it; with `rail`
     an iron railing up each side (a brownstone's stoop)."""
+    if f.get("grand"):
+        return _monument("steps")(cv, m, f, mats, pieces, floor)
     side, u, w = f["side"], f["u"], f["w"]
     top, rise = int(f["top"]), max(1, int(f["rise"]))
     owner = ("out", m["id"])
@@ -518,6 +571,8 @@ def bay(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     roof and a sill under it."""
     side, u, w, D, y, h = f["side"], f["u"], f["w"], int(f["depth"]), int(f["y"]), int(f["h"])
     owner = ("out", m["id"])
+    if f.get("round"):
+        return _bowed_bay(cv, m, f, mats)
     for t in range(u, u + w):
         for o in range(1, D + 1):
             cv.put(local(m, side, t, y - 1, o), "slab_top", mats["trim"], owner, _free)
@@ -529,6 +584,31 @@ def bay(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
                     cv.put(local(m, side, t, j, o), "full", mats["frame"], owner, _free)
                 elif face:
                     cv.put(local(m, side, t, j, o), "pane", mats["window"], owner, _free, label="window")
+
+
+def _bowed_bay(cv: Canvas, m: dict, f: dict, mats: dict) -> None:
+    """A round bay up to the eave: the wall's own blocks in a half round, tall windows between piers, a sill, and a roof that
+    climbs back to the wall's."""
+    side, u, w, D, y, h = f["side"], f["u"], f["w"], int(f["depth"]), int(f["y"]), int(f["h"])
+    owner, top = ("out", m["id"]), wall_rows(m)
+    out = {t: max(0, round(D * math.sqrt(max(0.0, 1.0 - ((t + 0.5 - u - w / 2) / (w / 2)) ** 2)))) for t in range(u, u + w)}
+    inside = lambda t, o: 1 <= o <= out.get(t, 0)      # noqa: E731
+    for t in range(u, u + w):
+        for o in range(1, out[t] + 1):
+            for j in range(y - 2, top):
+                if j < 0 or not (j == y - 2 or not (inside(t - 1, o) and inside(t + 1, o) and inside(t, o + 1))):
+                    continue
+                glass = y <= j < y + h and (t - u) % 2 == 1 and not inside(t, o + 1)
+                cv.put(local(m, side, t, j, o), "pane" if glass else "full", mats["window"] if glass else mats["trim"] if j == y - 1 else mats["wall"],
+                       owner, _free, **({"label": "window"} if glass else {}))
+    reach = {t: max(out.get(t + q, 0) for q in (-1, 0, 1)) + 1 for t in range(u - 1, u + w + 1)}
+    most = 2 * max(1, int(float(m["roof"].get("pitch") or 0.5) * min(m["w"], m["d"]) / 2) - 1) if m["roof"]["type"] != "flat" else 3
+    for t in reach:                                    # its roof, back into the slope behind it and no higher
+        for o in range(-2 * D, reach[t] + 1):
+            k = min(reach[t] - o, 2 * min(t - u + 2, u + w + 1 - t) + 1, most)
+            edge = o > 0 and (o == reach[t] or o > reach.get(t - 1, 0) or o > reach.get(t + 1, 0))
+            cv.put(local(m, side, t, top + (0 if edge else k // 2), o), "slab_bottom" if edge or k % 2 == 0 else "slab_top",
+                   mats["roof_edge"] if edge else mats["roof"], owner, _free)
 
 
 def marquee(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
@@ -724,6 +804,8 @@ def clock(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
     """A clock face in a wall: a dial `r` blocks round its centre (1: three across), `j` rows up
     (-1: near the top) and `t` along (-1: the middle), with a rim when it is big enough and two
     hands from the middle. It covers a window that is in its place."""
+    if f.get("grand"):
+        return _monument("clock")(cv, m, f, mats, pieces, floor)
     side, r = f["side"], max(1, int(f["r"]))
     over = lambda c: c is not None and c[2] in (("wall", m["id"]), ("frame", m["id"]), ("open", m["id"]))  # noqa: E731
     length = wall_length(m, side)
@@ -850,15 +932,25 @@ def dome_feature(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> Non
 
 
 def finial(cv: Canvas, m: dict, f: dict, mats: dict, pieces, floor) -> None:
-    """A mast on the middle of a mass's roof (a pagoda's spire): fence posts with two rings."""
+    """A mast on the middle of a mass's roof (a pagoda's spire): fence posts with two rings, or a small `cross` near its top;
+    its lowest `solid` rows whole blocks of `material`, the next `foot` a thicker post of it."""
     x0, x1, z0, z1 = mass_bounds(m)
     cx, cz = (x0 + x1) // 2, (z0 + z1) // 2
+    if m.get("shape") == "tripod":
+        cx, cz = (int(round(v)) for v in wings_middle(m))
     top = max((y for (x, y, z) in cv.cells if x == cx and z == cz), default=m["y"] + wall_rows(m))
     h = int(f["h"]) or max(4, round(min(m["w"], m["d"]) * 0.7))
     owner = ("roof", m["id"])
+    solid, foot = (int(f.get(k, 0)) if f.get("material") else 0 for k in ("solid", "foot"))
+    foot += solid
     for j in range(1, h + 1):
-        cv.put((cx, top + j, cz), "fence", mats["railing"], owner, _empty)
-    for j in sorted({max(1, h // 3), max(2, 2 * h // 3)}):
+        thick = j <= foot
+        cv.put((cx, top + j, cz), "full" if j <= solid else "wall" if thick else "fence", f["material"] if thick else mats["railing"], owner, _empty)
+    if f.get("cross"):
+        for j in (foot + 1, h - 2):
+            for dx, dz in OUT.values():
+                cv.put((cx + dx, top + j, cz + dz), "fence", mats["railing"], owner, _empty)
+    for j in sorted({max(1, h // 3), max(2, 2 * h // 3)}) if f.get("rings", True) else ():
         for dx, dz in OUT.values():
             cv.put((cx + dx, top + j, cz + dz), "slab_bottom", mats["roof_edge"], owner, _empty)
 
@@ -868,3 +960,14 @@ FEATURES = {"portico": portico, "porch": porch, "balcony": balcony, "bay": bay, 
             "dome": dome_feature, "finial": finial, "deck": deck, "veranda": veranda, "steps": steps,
             "clock": clock, "turret": turret, "tank": tank, "fire_escape": fire_escape, "marquee": marquee,
             "bell_gable": bell_gable, "sign": sign}
+
+
+def _monument(kind: str):
+    """A part of `monument`, which draws with this module's canvas and is loaded when first asked for."""
+    def draw(*args):
+        from .monument import FEATURES as grand
+        grand[kind](*args)
+    return draw
+
+
+FEATURES.update({k: _monument(k) for k in ("arcade", "statue", "relief", "pinnacles", "lucarnes", "balustrade")})

@@ -88,31 +88,38 @@ photo -> read -> find the building -> measure -> compose -> build -> check and c
    shutters, chimneys, and the drive, path, hedges and fences on the ground. Code drops outlines
    that cannot be true, looks for spots whose colour is off, and asks about those close up.
    Last it outlines the building's blocks with their roofs (`massing.py`), and each porch and
-   balcony with what holds it up (`porches.py`). A wall outlined together with its gable ends at
+   balcony with what holds it up (`porches.py`), and is asked what a classical building's entrance
+   front has (`grand.py`): its columns or arches, its steps, and the figures on it. A wall outlined together with its gable ends at
    the eave, and one outlined only above a porch goes down to the ground.
    These answers sometimes contradict each other. Where they do, the model is asked again about
    that very spot, in a red box (`arbiter.py`): which way a roof runs, whether an outlined
    section is one or only a side wall, whether a porch is really there, and whether each
    outlined chimney and dormer is one. Of a building with a flat roof it is asked whether its plan is
-   a box or a wedge. Each is asked at least twice with the choices reversed,
+   a box or a wedge, and of a tower that is wider at its foot, whether that is its own base. Each is asked at least twice with the choices reversed,
    and only a clear answer is acted on.
 2. **Find the building** (`segment.py`): a segmentation model (EoMT) picks out the building's
    pixels, leaving out trees, cars and sky.
 3. **Measure** (`measure.py`): MapAnything turns the photo into 3D points in metres, giving
-   the building's size and its place in front of the camera, and which way each outlined
-   roof runs. What stands clearly behind the building or far in front of it (a neighbour, a hazy
+   the building's size and its place in front of the camera, which way each outlined
+   roof runs, and how far from the camera each front wall, window and porch post is. What stands clearly behind the building or far in front of it (a neighbour, a hazy
    skyline) is taken out of its pixels. A tall building's windows are too many to outline, but they
    repeat: `grid.py` counts its storeys and windows from that pattern, and reads from its outline
-   where it steps back, how much it leans in and how high its spire is.
+   where it steps back, how much it leans in and how high its spire is. A tower that stands by itself
+   is followed from the tip to the ground (`stages.py`): its shaft, its wider or narrower stages, its
+   slopes, their colours and openings, and its clock. The wide base a tower stands on is followed
+   outwards from its foot (`podium.py`) and built as terraces, with the entrance hall before them.
 4. **Compose** (`compose.py`, `facade.py`, `styles.py`, `materials.py`): all of that becomes a
    blueprint (parts, roofs, openings); each part's blocks are matched to the material and colour
    the model named and to the photo's own pixels; anything the builder can't do is listed as a
-   conflict.
-5. **Build** (`build.py`, `parts.py`, `minecraft/`): the blueprint becomes blocks and a
+   conflict. Where a house's front walls stand in steps, its ground plan comes from their measured
+   distances (`plan3d.py`). A classical building large enough for it gets a front in proportion: a temple
+   front, a great arcade, or a tower's base, shaft and crown.
+5. **Build** (`build.py`, `parts.py`, `monument.py`, `minecraft/`): the blueprint becomes blocks and a
    `.schem` file.
 6. **Check and correct** (`refine.py`, `camera.py`, `score.py`, `edits.py`): the photo's camera
    and the building's height, depth and width are fitted together to the photo's outline, for its
-   parts as read and for its blocks as outlined; the better match is kept. Each
+   parts as read, for its blocks as outlined, and for those with their walls where they were measured
+   (whose sizes are not fitted); the best match is kept. Each
    window and door goes on the wall its box covers seen through that camera, at its place
    between that wall's outlined edges and in the photo's own rows, and the floors follow. So does what was
    traced (`front.py`): patches of brick or stone, porches, set-back entries, shutters, extra
@@ -129,10 +136,10 @@ The code is in `blueprint/`, and `photo.py` runs the whole chain.
 ## Blueprints
 
 A blueprint is a JSON description of a building, about 200 values for a house: `materials`
-(the block for each role), `masses` (boxes, wedges, round or octagonal towers, fronts that curve out
-and open frames, each with its own walls, storeys and a roof: gable, hip, mansard, gambrel, dome,
+(the block for each role), `masses` (boxes, wedges, round or octagonal towers, towers of three wings,
+fronts that curve out and open frames, each with its own walls, storeys and a roof: gable, hip, mansard, gambrel, dome,
 spire, pagoda...), `openings` (windows, doors, arches), `features` (chimneys, porches, balconies,
-dormers, bay windows and more) and `site` (ground, bushes, trees). `blueprint/spec.py` is
+dormers, bay windows, columned fronts, statues, clocks and more) and `site` (ground, bushes, trees). `blueprint/spec.py` is
 the full reference. You can write one by hand and build it:
 
 ```
@@ -144,18 +151,18 @@ r2m_measure\Scripts\python -m blueprint blueprint\examples\cottage.json --out ou
 On 50 photos of all kinds of buildings, labelled by hand, the vision model reads the roofs of
 138 of 157 parts right, and the parts themselves (how many, which is tallest, where they stand)
 161 times in 185. Its main wall material is right on 89 of 92 photos. All 136 test photos give a
-build. Their average build-to-photo score is 0.59 (1 would be a perfect match), and 0.63 on
-another 17, six of them skyscrapers. What
-the model's answers leave unsettled is not scored, and what they all get wrong scores as right, so
-compare the pictures too. Windows, proportions and outlines
-come closest; ornament and unusual shapes are the weakest.
+build. Their average build-to-photo score is 0.58 (1 would be a perfect match), and 0.63 on
+another 17, six of them skyscrapers. What the model's answers leave unsettled is not scored, and
+what they all get wrong scores as right. Classical fronts with real columns and steps often score
+lower than plainer builds that look less like the photo. So compare the pictures too. Windows,
+proportions and outlines come closest; ornament and unusual shapes are the weakest.
 
 ## Limitations
 
 - **One photo, one view.** The back, and any side the photo doesn't show, is guessed.
 - **Builds are made from a fixed set of parts:** boxes, wedges, round, octagonal and tapering
   towers, curved fronts, and a range of roofs and features. Other shapes become the nearest parts,
-  and carvings and ornament are left out.
+  and most carvings and ornament are left out.
 - **Buildings that don't fit in the photo are hard to size.** A tall building seen whole gets its
   proportions from its outline. One that runs out of the photo, or is seen steeply from below, can
   come out far too low or wide. Photos taken from below also make the previews look up at the build

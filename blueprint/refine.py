@@ -162,7 +162,22 @@ def prepare(path: Path, out: Path, vlm, seg, roof_view: str = ROOF_VIEW) -> dict
         add_outlines(stem, out, vlm)
     if facts["ok"] and not (out / f"{stem}.settled.json").is_file():
         add_settled(stem, out, vlm)
+    if facts["ok"] and not (out / f"{stem}.grand.json").is_file():
+        add_grand(stem, out, vlm)
     return facts
+
+
+def add_grand(stem: str, out: Path, vlm) -> dict | None:
+    """What the entrance front of a grand building shows (`grand.ask`), saved as <stem>.grand.json; None for others."""
+    from PIL import Image
+
+    from . import grand
+    read = _json(out / f"{stem}.read.json") or {}
+    if not grand.asked_of(read):
+        return None
+    got = grand.ask(vlm, Image.open(out / "_work" / stem / "photo.png").convert("RGB"))
+    (out / f"{stem}.grand.json").write_text(json.dumps(got, indent=1), encoding="utf-8")
+    return got
 
 
 def outlines_of(stem: str, out: Path, read: dict, facts: dict, size) -> tuple:
@@ -175,6 +190,9 @@ def outlines_of(stem: str, out: Path, read: dict, facts: dict, size) -> tuple:
     work = out / "_work" / stem
     # (the cut-out as it was when the blocks were numbered: `measure.put_right`)
     mask = np.array(Image.open(work / ("first.png" if (work / "first.png").is_file() else "mask.png"))) > 127
+    where = (_json(out / f"{stem}.measure.json") or {}).get("items") or []      # where each was measured in 3D (`measure.fronts`)
+    if len(where) == len(drawing.get("items") or []):
+        drawing = dict(drawing, items=[dict(i, spot=s) for i, s in zip(drawing["items"], where)])
     stands = porches.settle(outlines.get("porches"), facts["frame"], size)
     x0, y0, x1, y1 = facts["frame"]
     ground = [[(p["box"][q] * (x1 - x0) + x0) / size[0] if q % 2 == 0 else (p["box"][q] * (y1 - y0) + y0) / size[1] for q in range(4)]
@@ -192,7 +210,12 @@ def add_settled(stem: str, out: Path, vlm) -> dict:
     t = time.time()
     photo = Image.open(out / "_work" / stem / "photo.png").convert("RGB")
     read, facts = _json(out / f"{stem}.read.json") or {}, _json(out / f"{stem}.photo.json") or {}
-    got = arbiter.settle(vlm, photo, facts, read, *outlines_of(stem, out, read, facts, photo.size))
+    outlines = outlines_of(stem, out, read, facts, photo.size)
+    base, full = base_of(stem, out, read, facts, photo, *outlines), None
+    if base and Path(facts.get("photo") or "").is_file():
+        from PIL import ImageOps
+        full = ImageOps.exif_transpose(Image.open(facts["photo"])).convert("RGB")
+    got = arbiter.settle(vlm, photo, facts, read, *outlines, base, full)
     got["seconds"] = round(time.time() - t, 1)
     (out / f"{stem}.settled.json").write_text(json.dumps(got, indent=1), encoding="utf-8")
     return got
@@ -323,6 +346,19 @@ def roof_pass(vlm, photo, read: dict, mask=None, view: str = "full") -> list:
     return out
 
 
+def base_of(stem: str, out: Path, read: dict, facts: dict, photo, blocks: list, stands: list, items: list) -> dict | None:
+    """The wide base a prepared photo's tower seems to stand on (`podium.find`), with what is outlined before it."""
+    from PIL import Image
+
+    from . import podium
+    x0, y0, x1, y1 = facts["frame"]
+    things = [p["box"] for p in stands if p["what"] != "balcony"] + [i["box"] for i in items if i["kind"] == "porch_roof"]
+    things = [[x0 + b[0] * (x1 - x0), y0 + b[1] * (y1 - y0), x0 + b[2] * (x1 - x0), y0 + b[3] * (y1 - y0)] for b in things]
+    work = out / "_work" / stem
+    return podium.find(str(read.get("kind") or ""), blocks, np.array(photo), np.array(Image.open(work / "mask.png")) > 127,
+                       np.array(Image.open(work / "labels.png")), things)
+
+
 def trusted_measure(out: Path, stem: str, facts: dict | None) -> dict | None:
     """MapAnything's measurement when the building was segmented cleanly, with the frame's
     height / width for when its size fails; else None (typical sizes)."""
@@ -353,11 +389,18 @@ def evaluate_bp(bp: dict, ctx: dict, state: dict | None = None, place: bool = Tr
     from .facade import fractions
     from .camera import picture
     conflicts = list((bp.get("meta") or {}).get("conflicts") or [])
+    if (bp.get("meta") or {}).get("staged"):           # a tower from its own outline has its openings
+        from .spec import load
+        bp, place = load(bp), False
     if place and (ctx.get("boxes") or ctx.get("openings3d") or ctx.get("items")):
         meta = bp.get("meta")
         bp, notes = placed(bp, ctx)
         bp["meta"] = meta
         conflicts += notes["grown"] + notes["lost"]
+    if place:
+        from . import grand
+        from .spec import load
+        bp = grand.finish(load(bp), ctx.get("grand"), ctx.get("lift") or 0.0, ((ctx.get("exact") or {}).get("wall")))
     b = build(bp)
     key = hashlib.md5(b["shape"].tobytes() + b["material"].tobytes() + str(b["dims"]).encode()).hexdigest()
     pic = picture(b, ctx["camera"], ctx["size"])
@@ -392,19 +435,19 @@ def placed(bp: dict, ctx: dict) -> tuple:
     """A blueprint with the photo's openings: its boxes seen through the photo's camera, else where
     MapAnything put them."""
     from . import front
-    from .facade import place_openings, place_openings_3d
+    from .facade import place_openings, place_openings_3d, show_garages
     if ctx.get("items") and ctx.get("gables"):
         bp, _ = front.add_gables(bp, ctx["items"], ctx["camera"])
     if ctx.get("boxes"):
         bp, notes = place_openings(bp, ctx["boxes"], ctx["camera"], ctx.get("side"), ctx.get("garages", True),
-                                   ctx.get("lofts", False), ctx.get("stand"))
+                                   ctx.get("lofts", False), ctx.get("stand"), ctx.get("plan"))
     elif ctx.get("openings3d"):
         bp, notes = place_openings_3d(bp, ctx["openings3d"], ctx.get("side"), ctx.get("garages", True))
     else:                                              # too many to box: compose's own rows of them
         notes = {"grown": [], "lost": []}
     if ctx.get("items") and ctx.get("camera"):
         bp, more = front.draw_on(bp, ctx["items"], ctx["camera"], ctx.get("bays", True), ctx.get("walls"),
-                                 ctx.get("stand"), ctx.get("counted") or ())
+                                 ctx.get("stand"), ctx.get("counted") or (), (ctx.get("plan") or {}).get("fronts"))
         notes = dict(notes, drawn=more)
     if ctx.get("porches") is not None and ctx.get("camera"):
         from . import porches
@@ -412,8 +455,9 @@ def placed(bp: dict, ctx: dict) -> tuple:
         from .spec import load
         bp = load(bp)
         notes = dict(notes, porches=porches.put(bp, build(bp), ctx["porches"], ctx["camera"], ctx.get("has") or {},
-                                                 ctx.get("spans"), ctx.get("trim")))
+                                                 ctx.get("spans"), ctx.get("trim"), ctx.get("plan") and dict(ctx["plan"], items=ctx.get("items") or [])))
         bp = load(bp)
+    show_garages(bp)
     return bp, notes
 
 
@@ -431,6 +475,14 @@ def _scores(res: dict) -> dict:
     return summary(res["scores"]) if res.get("scores") else {}
 
 
+def _spot_of(box: list, facts: dict, size) -> int | None:
+    """Which of the photo's openings a box in fractions of the building's frame is: its number in the list `measure` places."""
+    x0, y0, x1, y1 = facts["frame"]
+    mid = ((x0 + (box[0] + box[2]) / 2 * (x1 - x0)) / size[0] * 1000, (y0 + (box[1] + box[3]) / 2 * (y1 - y0)) / size[1] * 1000)
+    far = [(abs((o["box"][0] + o["box"][2]) / 2 - mid[0]) + abs((o["box"][1] + o["box"][3]) / 2 - mid[1]), k) for k, o in enumerate(facts["openings_all"])]
+    return min(far)[1] if far and min(far)[0] < 15 else None
+
+
 def context(stem: str, out: Path, gone=()) -> tuple:
     """(ctx, photo, read): what `evaluate` measures builds of one prepared photo with: its
     measures (`score.photo_facts`, and its openings on the building when MapAnything placed
@@ -438,28 +490,35 @@ def context(stem: str, out: Path, gone=()) -> tuple:
     the reading's parts to leave out (`absent`)."""
     from PIL import Image
 
-    from . import arbiter, camera, facade, grid, score, segment
+    from . import arbiter, camera, facade, grid, podium, score, segment
     from .compose import SLENDER
     read = _json(out / f"{stem}.read.json")
     facts = _json(out / f"{stem}.photo.json") or {}
     work = out / "_work" / stem
     photo = Image.open(work / "photo.png").convert("RGB")
+    facts["openings_all"] = facts.get("openings") or []
     facts["openings"] = facade.once(facts.get("openings"), photo.size)
     measure = trusted_measure(out, stem, facts)
+    settled = _json(out / f"{stem}.settled.json")
+    base = podium.sure(settled) if facts.get("ok") else None
+    if base:                                           # its building is as wide as the base its tower stands on
+        facts = podium.widened(facts, base)
     now = None                                         # its outlines and its reading, their disagreements settled
     if facts.get("ok") and read:
-        now = arbiter.apply(arbiter.reframed(_json(out / f"{stem}.settled.json"), facts), read, *outlines_of(stem, out, read, facts, photo.size),
+        now = arbiter.apply(arbiter.reframed(settled, facts), read, *outlines_of(stem, out, read, facts, photo.size),
                             (measure or {}).get("roofs"))
         read = now["read"]
         if gone:
             arbiter.drop_parts(read, gone)
-        grid.count(read, now["blocks"], np.array(photo), np.array(Image.open(work / "mask.png")) > 127)
+        mask = np.array(Image.open(work / "mask.png")) > 127
+        grid.count(read, now["blocks"], np.array(photo), podium.without(mask, base) if base else mask)
     pf = None
     if facts.get("ok"):
         seg = {"mask": np.array(Image.open(work / "mask.png")) > 127,
                "occluders": np.array(Image.open(work / "occluders.png")) > 127, "frame": facts["frame"]}
         boxes = facts.get("openings") or []
-        pf = score.photo_facts(np.array(photo), seg, boxes if (facts.get("openings_complete") or len(boxes) >= 3)
+        whole = dict(seg, mask=seg["mask"] | podium.pixels(np.array(Image.open(work / "labels.png")), base)) if base else seg
+        pf = score.photo_facts(np.array(photo), whole, boxes if (facts.get("openings_complete") or len(boxes) >= 3)
                                else None)
     side = ((facts or {}).get("locate") or {}).get("side", "none")
     openings3d = (measure or {}).get("openings") or None
@@ -473,7 +532,7 @@ def context(stem: str, out: Path, gone=()) -> tuple:
             for b in pf["openings"]["garage"]:
                 pf["openings"]["door" if b[3] - b[1] >= 1.4 * (b[2] - b[0]) and b[3] > 0.88 else "window"].append(b)
             pf["openings"]["garage"] = []
-        frame_boxes = [{"label": k, "box": b} for k, bs in pf["openings"].items() for b in bs
+        frame_boxes = [{"label": k, "box": b, "spot": _spot_of(b, facts, photo.size)} for k, bs in pf["openings"].items() for b in bs
                        if facts.get("openings_complete") or k == "door"] or None
     if pf is not None and measure and side in ("left", "right") and float(measure.get("corner_view_deg", 0)) >= 15 \
             and float(measure.get("depth_m", 0)) <= 1.3 * float(measure.get("width_m", 1)):
@@ -495,7 +554,18 @@ def context(stem: str, out: Path, gone=()) -> tuple:
            "openings3d": openings3d, "boxes": frame_boxes, "side": side if side in ("left", "right") else None, "garages": garages,
            "items": None, "gables": False, "aspect": photo.width / photo.height,
            "bays": bool((((read or {}).get("looks") or {}).get("features") or {}).get("bay_windows", True))}
+    from . import grand
     form, looks = (read or {}).get("form") or {}, ((read or {}).get("looks") or {}).get("parts") or []
+    seen = _json(out / f"{stem}.grand.json")
+    if form and seen and now and grand.fronted(seen) and not grand.low(now.get("porches"), now["blocks"]):
+        form["grand"], ctx["grand"] = dict(seen, straight=ctx["side"] is None), seen
+        ctx["lift"] = grand.raised(now["blocks"], facts.get("frame"), photo.height)
+    if form and now and facts.get("ok"):
+        from . import stages
+        if base:
+            form["podium"] = base
+        stages.put(form, str((read or {}).get("kind") or ""), now["blocks"], np.array(photo), np.array(Image.open(work / "mask.png")) > 127,
+                   np.array(Image.open(work / "labels.png")), base)
     if form and not form.get("gables") and STEPPED.search(str((read or {}).get("description") or "")):
         form["gables"] = "stepped"                     # (not every kind's form asks)
     ctx["walls"] = {f"p{k}": [w for w in (p.get("wall") or form.get("wall"), (looks[k] if k < len(looks) else {}).get("wall")) if w]
@@ -559,16 +629,24 @@ def same_walls(read: dict, blocks: list, items: list) -> None:
             looks[src]["wall"] = dict(said)
 
 
-def as_outlined(state: dict, ctx: dict) -> tuple:
+TOWER = 10               # a building of as many storeys is measured from too far below for its plan
+
+
+def as_outlined(state: dict, ctx: dict, measured: bool = True) -> tuple:
     """(state, ctx) with the building's parts as its blocks are outlined on the photo (`massing`), each with
-    its own colours; (None, None) when there are no outlines to use."""
+    its own colours, and (`measured`) where the 3D measurement has their front walls when those stand in
+    steps; (None, None) when there are no outlines to use."""
     from . import grid, massing
-    form = massing.outlined(state["form"], ctx.get("blocks") or [], ctx["aspect"])
+    measured = measured and max((int(p.get("storeys") or 1) for p in state["form"].get("parts") or [] if isinstance(p, dict)), default=1) < TOWER
+    form = massing.outlined(state["form"], ctx.get("blocks") or [], ctx["aspect"], (ctx.get("measure") or {}).get("fronts") if measured else None,
+                            float((ctx.get("measure") or {}).get("depth_m") or 0) if ctx.get("side") else 0.0)
     if form is None:
         return None, None
     walls = ctx.get("walls") or {}
+    measure = ctx.get("measure") or {}
     return dict(state, form=form), dict(
-        ctx, colours=ctx["exact"], spans=[b["at"] for b in ctx["blocks"]], stand=[b["at"] for b in ctx["blocks"]],
+        ctx, plan={k: measure[k] for k in ("fronts", "spots")} if form.get("planned") and measure.get("spots") else None,
+        colours=ctx["exact"], spans=[b["at"] for b in ctx["blocks"]], stand=[b["at"] for b in ctx["blocks"]],
         walls={f"p{k}": [dict(w, lab=(ctx["exact"]["parts"].get(k) or {}).get("wall")) for w in walls[f"p{p['from']}"]]
                for k, p in enumerate(form["parts"]) if walls.get(f"p{p['from']}")}, counted=grid.masses(form))
 
@@ -602,6 +680,14 @@ def absent(check: dict, form: dict, numbers: dict, blocks: list | None) -> list:
     return sorted(sorted(said, key=lambda i: float(parts[i].get("share") or 0))[:many])
 
 
+SIZED = ("storeys", "height", "depth", "footprint", "share", "part_height", "part_depth", "part_level", "part_forward", "mirror")
+
+
+def resizes(edit: dict, state: dict) -> bool:
+    """Whether a correction would change what a grand front's outlines settle: how large its parts are and where they stand."""
+    return bool(state["form"].get("drawn")) and edit["op"] in SIZED
+
+
 def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree", asked: tuple | None = None) -> tuple:
     """(build, log entry): the photo-only check (`vision.check`: each of the build's parts as
     the photo shows it, asked of the photo alone) against the build, and each correction its
@@ -626,7 +712,7 @@ def check_round(cur: dict, ctx: dict, vlm, photo, log=print, mode: str = "agree"
     entry = {"round": "check", "mode": mode, "check": {k: v for k, v in chk.items() if k not in ("text", "text2")},
              "parts": descs,
              "door_levels": door_levels, "measured": _scores(cur), "judged": []}
-    todo = list(cands)
+    todo = [e for e in cands if not resizes(e, cur["state"])]
     for _ in range(3):                                 # again after a change: a split level needs its storey first
         left, changed = [], False
         for e in todo:
@@ -696,6 +782,7 @@ def own_gain(edit: dict, before: dict, after: dict) -> float:
 DRAWN = {"gables": ("gable",), "porches": ("porch_roof", "post", "railing"), "walls": ("wall",),
          "details": ("shutter", "bay", "dormer", "chimney")}
 POOR = {"gables": 0.02, "porches": 0.035, "walls": 0.035, "details": 0.02}    # (the score hardly sees a porch)
+DRAWN_FRONT = 0.1        # how much more a grand front's outlined proportions count than what the score says of them
 STANDING = 0.08          # the same for the porches and balconies outlined on their own (`porches`)
 
 # the heights and depths the fit tries, times the reading's
@@ -734,7 +821,8 @@ def fit_shape(cur: dict, ctx: dict, log=print) -> tuple:
         return camera.likeness(sil, pf) - 0.015 * (np.log(sc[axis]) / 0.3) ** 2, state
     for _ in range(2):
         changed = False
-        for axis in ("height", "depth", "width"):
+        # (its sizes were measured in 3D, or a grand front's were drawn on the photo, which looks straight at it)
+        for axis in () if cur["state"]["form"].get("planned") or cur["state"]["form"].get("drawn") or ctx.get("rough") else ("height", "depth", "width"):
             base = try_scale(axis, 1.0)
             tried = [t for t in (try_scale(axis, f) for f in FIT_STEPS) if t is not None]
             if base is None or not tried:
@@ -832,24 +920,37 @@ def start_build(stem: str, out: Path, log=print, gone=()) -> tuple:
     from . import edits as E
     from .spec import BlueprintError
     ctx, photo, read = context(stem, out, gone)
-    start, start2, ctx2 = E.initial(read), *as_outlined(E.initial(read), ctx)
+    start = E.initial(read)
+    outlined = [as_outlined(E.initial(read), ctx)]
+    if outlined[0][0] is None:
+        outlined = []
+    elif outlined[0][0]["form"].get("planned"):        # and as it is without the measured walls: a measurement can be off
+        outlined.append(as_outlined(E.initial(read), ctx, False))
 
     def fitted_build(state, ctx):
+        if state["form"].get("planned") and ctx["photo_facts"] is not None:      # seen from where it was measured
+            from . import camera
+            ctx["camera"] = camera.from_fronts(ctx["camera"], ctx["measure"]["fronts"], build_of(state, ctx)["shape"] > 0)
         cur, fitted = fit_shape(evaluate(state, ctx), ctx, log)
         return without_poor(with_gables(cur, ctx, log), ctx, log), fitted
+    ctx["rough"] = any(s["form"].get("drawn") for s, _ in outlined)      # (only looked at next to the outlined one: not fitted as closely)
     cur, fitted = fitted_build(start, ctx)
     shape = "read"
-    if start2 is not None:                             # its parts as read, or as outlined: what fits the photo
+    parts = len(start["form"].get("parts") or [])
+    best = cur["measured"]
+    for start2, ctx2 in outlined:                      # its parts as read, or as outlined: what fits the photo
         try:
             cur2, fitted2 = fitted_build(start2, ctx2)
         except (BlueprintError, ValueError, KeyError, TypeError, IndexError) as ex:
             log(f"  the outlined blocks cannot be built: {ex}")
         else:
-            a, b = cur["measured"], cur2["measured"] - stretched(fitted2.get("scale"))
-            log(f"  as read {a:.3f}, as outlined {b:.3f}")
-            more = len(start2["form"]["parts"]) > len(start["form"].get("parts") or [])
-            if b >= a + (0.01 if more else 0.0):      # (more parts fit any outline better)
-                cur, fitted, ctx, start, shape = cur2, fitted2, ctx2, start2, "outlined"
+            b = cur2["measured"] - stretched(fitted2.get("scale"))
+            log(f"  {'as read' if shape == 'read' else 'the best so far'} {best:.3f}, as outlined"
+                f"{' and measured' if start2['form'].get('planned') else ''} {b:.3f}")
+            more = shape == "read" and len(start2["form"]["parts"]) > parts
+            b += DRAWN_FRONT if start2["form"].get("drawn") else 0.0
+            if b >= best + (0.01 if more else 0.0):    # (more parts fit any outline better)
+                cur, fitted, ctx, start, shape, best = cur2, fitted2, ctx2, start2, "outlined", b
     return cur, fitted, ctx, photo, start, shape
 
 
@@ -885,6 +986,7 @@ def refine_one(stem: str, out: Path, vlm, rounds: int = 8, log=print, check: str
         hist.append(entry)
         cands = E.from_conflicts(cur.get("conflicts"), cur["state"], cur["bp"])
         cands += E.from_measures(cur["diag"], cur["state"], cur["bp"]) if cur["diag"] else []
+        cands = [e for e in cands if not resizes(e, cur["state"])]
         better = []
         for e in cands:
             name = E.label(e)
@@ -999,7 +1101,7 @@ def summary(out: Path) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("stage", choices=("prepare", "roofs", "looks", "draw", "settle", "run", "judge", "summary"))
+    ap.add_argument("stage", choices=("prepare", "roofs", "looks", "draw", "settle", "grand", "run", "judge", "summary"))
     ap.add_argument("photos", nargs="*", type=Path, help="photos, or folders of <id>/photo.jpg")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--rounds", type=int, default=8)
@@ -1019,7 +1121,7 @@ def main(argv=None) -> int:
         print(json.dumps(summary(out), indent=1))
         return 0
     photos = photos_of(args.photos)
-    suffix = {"prepare": "photo", "run": "refine", "judge": "judge", "roofs": "read", "looks": "read", "draw": "drawing", "settle": "settled"}[args.stage]
+    suffix = {"prepare": "photo", "run": "refine", "judge": "judge", "roofs": "read", "looks": "read", "draw": "drawing", "settle": "settled", "grand": "grand"}[args.stage]
     if args.stage in ("roofs", "looks"):               # readings that have no such pass yet
         todo = [p for p in photos if (out / f"{stem_of(p)}.read.json").is_file() and (
             args.redo or args.stage not in (_json(out / f"{stem_of(p)}.read.json") or {}))]
@@ -1061,6 +1163,8 @@ def main(argv=None) -> int:
                 r = add_settled(stem, out, vlm)
                 print(f"{stem}: {r['seconds']} s, side {r['side'] and r['side']['is']}, roofs {[w['is'] for w in r['ways']]}, "
                       f"porches {[a['is'] for a in r['porches']]}", flush=True)
+            elif args.stage == "grand":
+                print(f"{stem}: {add_grand(stem, out, vlm)}", flush=True)
             elif args.stage == "prepare":
                 f = prepare(p, out, vlm, seg, args.roof_view)
                 print(f"{stem}: {time.time() - t:.0f} s, building {f['share']:.0%} of the photo, side {f['locate']['side']}, "

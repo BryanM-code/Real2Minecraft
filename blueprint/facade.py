@@ -450,18 +450,25 @@ def _refloor(bp: dict, m: dict, rows: list) -> None:
 
 
 def place_openings(bp: dict, boxes: list, cam: dict, side_seen: str | None = None, garages: bool = True,
-                   lofts: bool = False, spans: list | None = None) -> tuple:
+                   lofts: bool = False, spans: list | None = None, plan: dict | None = None) -> tuple:
     """(blueprint, notes): `place_openings_3d` with the photo's camera instead of MapAnything's
     points: `boxes` ([{"label", "box" as fractions of the building's frame}]) are looked at through
     `cam`, and each opening goes on the wall its box covers, where it covers it (`aligned` by the
     outlined walls `spans`), its windows in the rows the photo has them in (`_rows_of`), and the floors
-    under those. `lofts`: a door upstairs is a closed one (a barn's)."""
+    under those. `lofts`: a door upstairs is a closed one (a barn's). `plan` ({"fronts", "spots"}): where the openings
+    and the walls were measured, for a build whose blocks stand as they were (`plan3d`)."""
+    from . import plan3d
     from .build import build
     bp = load(copy.deepcopy(bp))
     b = build(bp)
     index = {m["id"]: k for k, m in enumerate(bp["masses"])}
     land, move, new, lost = lander(bp, b, cam), aligned(bp, b, cam, spans), [], []
-    spots, stand = [land(move(o["box"], False)) for o in boxes], {}
+    if plan:                                           # the windows of a round bay go with it
+        bays = plan3d.bay(bp, boxes, plan["spots"], plan["fronts"])
+        bp["features"] = [f for f in bp["features"] if f["kind"] != "bay" or not bays] + [f for _, f in bays]
+        gone = {n for ks, _ in bays for n in ks}
+        boxes = [o for n, o in enumerate(boxes) if n not in gone]
+    stand, spots = {}, plan3d.openings(bp, boxes, plan["fronts"], plan["spots"], side_seen) if plan else [land(move(o["box"], False)) for o in boxes]
     up = {}
 
     def top_at(at):
@@ -507,6 +514,14 @@ def place_openings(bp: dict, boxes: list, cam: dict, side_seen: str | None = Non
         else:
             lost.append(f"{kind} on {m['id']}'s {side} wall at row {(j0 + j1) / 2:.0f}: above its walls (in the roof)")
     return _finish(bp, new, lost, side_seen)
+
+
+def show_garages(bp: dict) -> None:
+    """A garage door in the block of the wall it is in would not be seen: in boards there."""
+    for m in bp["masses"]:
+        mats = dict(bp["materials"], **(m.get("materials") or {}))
+        if mats.get("garage") == mats["wall"] and any(o["kind"] == "garage" and o["mass"] == m["id"] for o in bp["openings"]):
+            m["materials"] = dict(m.get("materials") or {}, garage="pale_oak_planks" if mats["wall"] != "pale_oak_planks" else "smooth_quartz")
 
 
 def _finish(bp: dict, new: list, lost: list, side_seen: str | None) -> tuple:
@@ -642,7 +657,7 @@ def _snap(kind: str, m: dict, side: str, t0: float, t1: float, j0: float, j1: fl
         h = max(3, min(rows - 1, int(round(j1 - max(0.0, j0))), sh - 1 if len(floors) > 1 else sh))
         u = max(0, min(length - w, int(round((t0 + t1) / 2 - w / 2))))
         return {"mass": m["id"], "side": side, "kind": "garage", "u": u, "y": 0, "w": w, "h": h, "frame": "top",
-                "lights": h >= 4 and w <= 8}             # a house's has a row of small panes near its top
+                "lights": h >= 4 and w <= max(8, 3 * h)}             # a house's has a row of small panes near its top
     jc = (j0 + j1) / 2
     floor = max([f for f in floors if f <= jc] or floors[:1])
     if kind == "door" and (floor > floors[0] and j0 > floor or j0 > floors[0] + max(4, sh)):

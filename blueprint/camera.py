@@ -42,6 +42,20 @@ def from_measure(side: str, measure: dict | None) -> dict:
     return {"yaw": round(yaw, 2), "eye": round(min(eye, 6.0), 4), "dist": round(dist, 3), "tilt": 0.5}
 
 
+def from_fronts(start: dict, fronts: list, occ: np.ndarray) -> dict:
+    """The camera `start` moved to where the 3D measurement has it before the building's front walls (`measure.fronts`),
+    for a build whose walls stand as they were measured."""
+    width, middle, _ = frame(occ)
+    left, right, near = min(f["from"] for f in fronts), max(f["to"] for f in fronts), max(f["at"] for f in fronts)
+    if near > -1e-3 or right - left < 1e-3:
+        return start
+    unit = width / (right - left)
+    x = left * unit + width / 2                        # the building's middle, to the right of the camera
+    z = occ.any((0, 1)).nonzero()[0].max() + 1 - near * unit - middle[2]
+    d = math.hypot(x, z) / width
+    return dict(start, yaw=round(math.degrees(math.atan2(x, z)), 2), dist=round(d, 3), eye=round(start["eye"] * d / start["dist"], 4))
+
+
 def frame(occ: np.ndarray) -> tuple:
     """(front width, middle, foot) of a build's blocks (a boolean (X, Y, Z) grid), in blocks."""
     idx = np.argwhere(occ)

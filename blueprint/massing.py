@@ -75,10 +75,17 @@ def settle(text: str, mask) -> list:
     # one block cut into its storeys: the same width, one on the other
     blocks.sort(key=lambda b: b["wall"][1])
     kept = []
+    for b in blocks:                                   # a gable's end no higher than the rest is a wing's, not a tower's
+        if b["block"] == "tower" and "gable end" in b["roof"] and b["storeys"] <= max((q["storeys"] for q in blocks if q is not b), default=0) \
+                and b["wall"][2] - b["wall"][0] > 0.6 * (b["wall"][3] - b["wall"][1]) * h / w:
+            b["block"] = "wing"
     for b in blocks:
         for a in kept:
             if "tower" not in (a["block"], b["block"]) and _across(a["wall"], b["wall"]) > 0.8 \
                     and b["wall"][1] > a["wall"][1] + 0.5 * (a["wall"][3] - a["wall"][1]):
+                if b["top"] and b["storeys"] < a["storeys"] and b["top"][3] - b["top"][1] > 0.1 * (a["wall"][3] - a["wall"][1]) \
+                        and b["top"][1] > a["wall"][1] + 0.2 * (a["wall"][3] - a["wall"][1]):
+                    a.setdefault("ahead", []).append(b)             # under a roof of its own: it stands before it
                 if b["wall"][3] > a["wall"][3] + 0.01:
                     # (an upper storey's number may already count the ones below it)
                     a["storeys"] = max(a["storeys"], b["storeys"] + (a["storeys"] == 1))
@@ -184,9 +191,10 @@ def source_of(blocks: list, parts: list) -> list:
     return source
 
 
-def outlined(form: dict, blocks: list, aspect: float) -> dict | None:
+def outlined(form: dict, blocks: list, aspect: float, fronts: list | None = None, deep: float = 0.0) -> dict | None:
     """A form with its parts as outlined, or None when the outlines say nothing it can use. `aspect`: the
-    photo's width over its height. Each part keeps "from", the number of the reading's part it is."""
+    photo's width over its height; `fronts` where the walls stand in 3D, `deep` how deep the building is (`plan_of`). Each part keeps "from", the number of the
+    reading's part it is."""
     parts = [p for p in form.get("parts") or [] if isinstance(p, dict)]
     if not blocks or not parts or form.get("units") or len(blocks) > 6:
         return None
@@ -202,6 +210,9 @@ def outlined(form: dict, blocks: list, aspect: float) -> dict | None:
     if read_w <= 0 or any(not p.get("eave_m") for p in parts):
         return None
     unit = read_w / ((right - left) * aspect)
+    from .plan3d import STEP, plan_of
+    plan = None if form.get("grand") or form.get("stages") else plan_of(blocks, fronts, deep)
+    whole = sum(q["wide"] for q in plan) if plan else read_w
     new, used = [], set()
     size = [(spans[k][1] - spans[k][0]) * (b["wall"][3] - b["wall"][1]) for k, b in enumerate(blocks)]
     if len(blocks) == len(parts):                      # the reading's own main part stays it
@@ -222,12 +233,28 @@ def outlined(form: dict, blocks: list, aspect: float) -> dict | None:
             p["front"] = dict(p.get("front") or {}, door=False, garage_doors=0)
             p["side_garage_doors"] = 0
         used.add(src)
+        if plan:                                       # as wide as it is in 3D, and as far forward; its back stays where it was
+            on = plan[k]
+            p.update(width_m=on["wide"], eave_m=on["eave"], share=round(100 * on["wide"] / whole, 1),
+                     forward_m=on["forward"] if abs(on["forward"]) >= STEP * whole / 2 else 0)
+            p["depth_m"] = round(on["deep"] if on["deep"] else float(p["depth_m"]) * whole / read_w + max(0.0, p["forward_m"]), 2)
+            if any(source[n] == src and "gable end" in q["roof"] for n, q in enumerate(blocks) if n != k) and "gable end" not in b["roof"]:
+                p["roof_seen"] = dict(p.get("roof_seen") or {}, front_top="eave")      # the gable read on its front is the next block's
+        before = [q for q in b.get("ahead") or [] if q["top"]]
+        on = plan[k]["ahead"][0] if plan and plan[k]["ahead"] else None
+        if before and on:                              # (how far it stands out is only known measured)
+            q = before[0]
+            p["ahead"] = {"from": on["from"], "to": on["to"], "forward_m": round(max(1.5, on["forward"]), 2), "eave_m": on["eave"],
+                          "roof": "gable" if "gable end" in q["roof"] else "hip", "garage": q["block"] == "garage"}
+        if form.get("grand"):                          # how far its eave is under the entrance front's
+            front = max(blocks, key=lambda q: (q["block"] == "main", size[blocks.index(q)]))
+            p["below_m"] = round((b["wall"][1] - front["wall"][1]) * unit, 2)
         if b.get("within") is not None:
             p["within"] = b["within"]
             p["front"] = dict(p.get("front") or {}, door=False, garage_doors=0)
         _roof(p, b, unit, aspect)
         new.append(p)
-    return dict(form, parts=new)
+    return dict(form, parts=new, **({"planned": True} if plan else {"drawn": True} if (form.get("grand") or {}).get("straight") else {}))      # (seen straight on, its outlines are its proportions)
 
 
 def _roof(p: dict, b: dict, unit: float, aspect: float) -> None:

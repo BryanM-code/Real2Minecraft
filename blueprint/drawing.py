@@ -44,6 +44,7 @@ MATERIALS = (("brick", "brick"), ("half-timber", "timber_frame"), ("timber fram"
              ("stone", "stone"), ("masonry", "stone"), ("granite", "stone"), ("marble", "stone"), ("concrete", "concrete"),
              ("glass", "glass"), ("metal", "metal"), ("steel", "metal"), ("siding", "wood_siding"), ("clapboard", "wood_siding"),
              ("shingle", "wood_siding"), ("wood", "wood_siding"), ("board", "wood_siding"), ("plank", "wood_siding"))
+PLAIN = ("brick", "stone", "concrete", "marble", "granite", "sandstone")      # materials that are colours too
 DETAIL_KINDS = (("shutter", "shutter"), ("bay", "bay"), ("chimney", "chimney"), ("dormer", "dormer"), ("vent", "vent"),
                 ("railing", "railing"), ("step", "step"), ("stair", "step"), ("post", "post"), ("column", "post"), ("pillar", "post"))
 GROUND_KINDS = (("driveway", "drive"), ("drive", "drive"), ("path", "path"), ("walkway", "path"), ("sidewalk", "path"),
@@ -80,7 +81,8 @@ def _colour(label: str) -> str:
     """The colour in a label "<what>, <colour>, <where>"."""
     from .materials import word_lab
     words = [p.strip() for p in str(label).lower().split(",")]
-    return next((p for p in words if p != "wood" and word_lab(p)), "")
+    named = [p for p in words if p != "wood" and word_lab(p)]
+    return next((p for p in named if p not in PLAIN), named[0] if named else "")      # ("brick, dark brown": dark brown)
 
 
 def _seen(rgb, mask, box, skip=()) -> list | None:

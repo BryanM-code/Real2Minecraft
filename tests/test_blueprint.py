@@ -1422,6 +1422,353 @@ class TallBuildings(unittest.TestCase):
         self.assertFalse(panels(counted=("p0",)))
 
 
+class Plan3D(unittest.TestCase):
+    """A house built where the 3D measurement has its front walls (`plan3d`): a garage before the left block, the entrance set
+    back between two others under a porch, the right block well forward."""
+
+    FRONTS = [{"at": -17.4, "from": 3.3, "to": 9.0, "low": 0.4, "high": 2.4, "ahead": [{"at": -15.2, "from": 3.4, "to": 8.4, "low": -3.0, "high": -0.5}]},
+              {"at": -15.7, "from": 9.5, "to": 11.1, "low": 0.0, "high": 2.5, "ahead": []},
+              {"at": -11.2, "from": 12.9, "to": 16.4, "low": -1.1, "high": 2.5, "ahead": []}]
+    BLOCKS = [{"block": k, "storeys": 2, "span": s, "wall": [s[0], 0.3, s[1], 0.7], "top": [s[0], 0.2, s[1], 0.3], "roof": r}
+              for k, s, r in (("main", (0.1, 0.5), "hip"), ("wing", (0.5, 0.7), "hip"), ("wing", (0.7, 0.92), "gable end to the camera"))]
+    FORM = {"parts": [{"part": "main", "width_m": 16, "depth_m": 12, "eave_m": 6, "storeys": 2, "roof": "hip", "front": {"garage_doors": 1}},
+                      {"part": "wing", "width_m": 14, "depth_m": 12, "eave_m": 6, "storeys": 2, "roof": "hip", "front": {"door": True}}],
+            "wall": {"material": "stucco", "colour": "white"}, "roof_colour": "brown"}
+
+    def built(self):
+        import copy
+        from blueprint.compose import compose
+        from blueprint.massing import outlined
+        blocks = copy.deepcopy(self.BLOCKS)
+        blocks[0]["ahead"] = [{"block": "garage", "wall": [0.2, 0.57, 0.5, 0.7], "top": [0.2, 0.48, 0.5, 0.55], "roof": "hip"}]
+        form = outlined(self.FORM, blocks, 1.5, self.FRONTS, 13.8)
+        return form, load(compose(form, "suburban", "house", {"width_m": 14, "depth_m": 13, "height_m": 6}))
+
+    def test_a_block_goes_on_behind_the_one_farther_forward(self):
+        from blueprint.plan3d import cuts, plan_of
+        self.assertEqual(cuts(self.FRONTS), [3.3, 9.5, 12.9, 16.4])
+        plan = plan_of(self.BLOCKS, self.FRONTS, 13.8)
+        self.assertAlmostEqual(plan[2]["forward"] / plan[2]["wide"], 6.2 / 3.5, 1)
+        self.assertGreater(plan[2]["deep"], plan[1]["deep"])
+        flat = [dict(f, at=-15.0, ahead=[]) for f in self.FRONTS]
+        self.assertIsNone(plan_of(self.BLOCKS, flat, 13.8))                 # one straight front: nothing to build from
+        self.assertIsNone(plan_of(self.BLOCKS, [self.FRONTS[0], None, self.FRONTS[2]], 13.8))
+
+    def test_the_garage_stands_before_the_house(self):
+        form, bp = self.built()
+        self.assertTrue(form["planned"])
+        by = {m["id"]: m for m in bp["masses"]}
+        front = lambda k: by[k]["z"] + by[k]["d"]      # noqa: E731
+        self.assertEqual({o["mass"] for o in bp["openings"] if o["kind"] == "garage"}, {"p0ahead"})
+        self.assertLess(by["p0ahead"]["walls"], by["p0"]["walls"] - 2)
+        self.assertTrue(front("p0") < front("p0ahead") and front("p0") < front("p1") < front("p2"))
+        build(bp)
+
+    def test_windows_on_the_walls_they_were_measured_at(self):
+        from blueprint.plan3d import openings
+        _, bp = self.built()
+        spot = lambda at, x, deep, wide, low=1.2, high=2.0: {"at": at, "x": x, "deep": deep, "wide": wide, "low": low, "high": high}      # noqa: E731
+        spots = [spot(-17.5, 4.1, .07, .46), spot(-19.0, 2.9, .96, .09), spot(-16.7, 9.35, .31, .06), spot(-11.3, 14.2, .28, .65),
+                 spot(-15.2, 5.9, .42, 3.7, -2.8, -1.2), spot(-33.7, 1.7, .5, .5), None]
+        got = openings(bp, [{"label": "window", "spot": k} for k in range(7)], self.FRONTS, spots, "left")
+        self.assertEqual([g and (g["mass"]["id"], g["side"]) for g in got],
+                         [("p0", "south"), ("p0", "west"), ("p1", "west"), ("p2", "south"), ("p0ahead", "south"), None, None])
+        self.assertLess(got[0]["t1"], got[0]["mass"]["w"] / 3)
+        self.assertGreater(got[0]["j0"], got[0]["mass"]["walls"] / 2)       # upstairs
+
+    def test_a_porch_under_a_gable_and_a_round_bay(self):
+        from blueprint.plan3d import bay, porch
+        _, bp = self.built()
+        post = lambda x: {"kind": "post", "box": [0.6, 0.6, 0.65, 0.9], "spot": {"at": -10.6, "x": x, "deep": .5, "wide": .5, "low": -2.0, "high": -0.3}}      # noqa: E731
+        gable = {"kind": "gable", "box": [0.6, 0.5, 0.8, 0.6], "spot": {"at": -10.6, "x": 11.3, "deep": 1, "wide": 4.1, "low": -0.3, "high": 1.0}}
+        outline = {"what": "porch", "held": "pillars", "supports": 2, "rail": "none", "roofed": True, "box": [0.5, 0.45, 0.85, 0.95]}
+        (_, f), = porch(bp, [outline], [post(9.9), post(12.5), gable], self.FRONTS)
+        self.assertEqual((f["mass"], f["gable"]), ("p1", True))
+        self.assertGreater(f["depth"], 8)
+        self.assertEqual(porch(bp, [outline], [gable], self.FRONTS), [])    # no posts seen: not known how far it stands out
+        spots = [{"at": a, "x": x, "deep": .3, "wide": .3, "low": 1.3, "high": 2.3} for a, x in ((-14.9, 11.3), (-14.1, 11.7), (-13.9, 12.4))]
+        (ks, g), = bay(bp, [{"label": "window", "spot": k} for k in range(3)], spots, self.FRONTS)
+        self.assertEqual((ks, g["mass"], g["round"]), ([0, 1, 2], "p1", True))
+        bp["features"] = [f, g]
+        b, m = build(load(bp)), next(m for m in bp["masses"] if m["id"] == "p1")
+        z = m["z"] + m["d"] - 1 + f["depth"]
+        self.assertNotEqual(cell(b, m["x"] + f["posts"][0], 2, z)[0], "air")                # a pillar
+        self.assertEqual(cell(b, m["x"] + f["w"] // 2, 2, z)[0], "air")                     # and the way in beside it
+
+    def test_the_camera_stands_where_it_was_measured(self):
+        from blueprint.camera import from_fronts
+        occ = np.ones((20, 10, 20), bool)
+        got = from_fronts({"yaw": 5.0, "eye": 0.1, "dist": 1.0, "tilt": 0.5}, self.FRONTS, occ)
+        self.assertGreater(got["yaw"], 20)                                  # the house is to its right
+        self.assertGreater(got["dist"], 1.2)
+
+    def test_brick_called_dark_brown_and_a_garage_door_like_its_wall(self):
+        from blueprint.drawing import _colour
+        from blueprint.facade import show_garages
+        self.assertEqual(_colour("brick, dark brown, upper right section"), "dark brown")
+        self.assertEqual(_colour("brick, left"), "brick")
+        bp = {"materials": {"wall": "smooth_quartz", "garage": "smooth_quartz"}, "masses": [{"id": "a"}, {"id": "b"}],
+              "openings": [{"kind": "garage", "mass": "a"}]}
+        show_garages(bp)
+        self.assertEqual([m.get("materials") for m in bp["masses"]], [{"garage": "pale_oak_planks"}, None])
+
+
+class Grand(unittest.TestCase):
+    """Temple fronts, great arcades and classical towers (`grand`, `monument`)."""
+
+    @staticmethod
+    def front(w=60, walls=36, pitch=0.5, **more):
+        return {"masses": [{"id": "p0", "x": 0, "z": 0, "w": 40, "d": 24, "y": 0, "walls": more.get("wings", 22), "storey_h": 11, "roof": {"type": "flat"}},
+                           {"id": "p1", "x": 40, "z": 0, "w": w, "d": 34, "y": 0, "walls": walls, "storey_h": 12,
+                            "roof": {"type": "gable", "ridge": "z", "pitch": pitch, "overhang": 1}},
+                           {"id": "p2", "x": 40 + w, "z": 0, "w": 40, "d": 24, "y": 0, "walls": more.get("wings", 22), "storey_h": 11, "roof": {"type": "flat"}}],
+                "materials": {"wall": "calcite", "door": "spruce_planks"},
+                "openings": [{"kind": "door", "mass": "p1", "side": "south", "u": 29, "y": 1, "w": 2, "h": 3}],
+                "features": more.get("features", []), "meta": {"style": "neoclassical", "kind": "government", **more.get("meta", {})}}
+
+    def test_a_temple_front(self):
+        from blueprint import grand
+        bp = load(self.front(features=[{"kind": "portico", "mass": "p1", "side": "south", "u": 0, "w": 60, "depth": 4, "columns": 8, "pediment": True}],
+                             meta={"front_slope": 0.6}))
+        got = load(grand.finish(bp, {"columns": 8, "triangle": "on the columns", "beside_steps": "seated figures"}, 0.25, (57, 0, -4)))
+        f = next(f for f in got["features"] if f["kind"] == "portico")
+        self.assertTrue(f["grand"] and f["columns"] == 8 and f["thick"] >= 3)
+        self.assertEqual(got["materials"]["wall"], "smooth_quartz")         # white marble, in blue evening light
+        self.assertAlmostEqual(next(m for m in got["masses"] if m["id"] == "p1")["roof"]["pitch"], 1 / 3)
+        self.assertGreater(next(m for m in got["masses"] if m["id"] == "p1")["walls"], 36 + 9)      # raised, and its beam over the columns
+        self.assertEqual(sum(f["kind"] == "statue" for f in got["features"]), 2)
+        self.assertTrue(any(o["kind"] == "panel" and o["h"] >= 8 and o["material"] == "spruce_planks" for o in got["openings"]))
+        b = build(got)
+        row = b["shape"][40 - b["origin"][0]:100 - b["origin"][0], f["lift"] + 12 - b["origin"][1], 34 + f["depth"] - 2 - b["origin"][2]] > 0
+        self.assertEqual(int((np.diff(row.astype(int)) == 1).sum() + row[0]), 8)            # eight columns, sky between them
+        self.assertTrue((row == row[::-1]).all())
+
+    def test_a_front_of_great_arches(self):
+        from blueprint import grand
+        seen = {"arches": 3, "between": "paired", "wall_above": True, "triangle": "behind the wall above", "figures_above": 5, "beside_steps": "lions",
+                "wing_ground": "arched", "wing_upper": "rect", "wing_columns": True, "roof_railing": True}
+        got = load(grand.finish(load(self.front(90, 60, wings=45, meta={"below": {"p0": 14, "p2": 14}})), seen, 0.2, (75, 1, 3)))
+        arcade = next(f for f in got["features"] if f["kind"] == "arcade")
+        self.assertEqual((arcade["arches"], arcade["columns"]), (3, "paired"))
+        self.assertEqual(got["materials"]["wall"], "mushroom_stem")         # a warm white stone
+        by = {m["id"]: m for m in got["masses"]}
+        self.assertEqual(by["p1"]["walls"] - by["p0"]["walls"], 14)         # the wings as far under it as in the photo
+        self.assertIn("attic", by)
+        self.assertEqual(sum(f["kind"] == "statue" and f["figure"] == "standing" for f in got["features"]), 6)      # a pair over each pair of columns
+        build(got)
+
+    def test_small_or_unasked_buildings_stay_as_they_are(self):
+        import copy
+        from blueprint import grand
+        bp = load(self.front())
+        self.assertEqual(grand.finish(copy.deepcopy(bp), None), bp)
+        small = load(house())
+        self.assertEqual({k: v for k, v in grand.finish(copy.deepcopy(small), {"columns": 4}).items() if k in ("masses", "features")},
+                         {k: small[k] for k in ("masses", "features")})
+
+    def test_what_is_no_grand_front(self):
+        from blueprint.grand import fronted, low
+        self.assertTrue(fronted({"columns": 6}) and fronted({"arches": 3, "between": "paired"}))
+        self.assertFalse(fronted({"columns": 2, "arches": 0}) or fronted({"arches": 2, "between": "none"}) or fronted(None))
+        blocks = [{"block": "main", "wall": [0.2, 0.5, 0.6, 0.9]}, {"block": "tower", "wall": [0.5, 0.1, 0.6, 0.9]}]
+        porch = lambda top: [{"what": "porch", "held": "columns", "box": [0.3, top, 0.6, 0.95]}]      # noqa: E731
+        self.assertTrue(low(porch(0.75), blocks))                           # an entrance porch under two more storeys
+        self.assertFalse(low(porch(0.45), blocks) or low([], blocks))
+
+    def test_outlines_are_proportions_only_seen_straight_on(self):
+        from blueprint.massing import outlined
+        part = lambda role, w: {"part": role, "shape": "box", "width_m": w, "depth_m": 12, "storeys": 2, "eave_m": 8, "roof": "flat"}      # noqa: E731
+        blocks = [{"block": k, "span": [a, b], "wall": [a, 0.4, b, 0.8], "top": None, "roof": "flat", "storeys": 2}
+                  for k, a, b in (("wing", 0.1, 0.35), ("main", 0.35, 0.65), ("wing", 0.65, 0.9))]
+        form = {"parts": [part("wing", 15), part("main", 18), part("wing", 15)]}
+        for grand, drawn in ({"columns": 6, "straight": True}, True), ({"columns": 6, "straight": False}, False), (None, False):
+            got = outlined(dict(form, **({"grand": grand} if grand else {})), blocks, 1.5)
+            self.assertEqual(bool(got.get("drawn")), drawn)
+            self.assertEqual("below_m" in got["parts"][0], bool(grand))
+
+    def test_the_loop_does_not_resize_an_outlined_front(self):
+        from blueprint.refine import resizes
+        drawn, plain = {"form": {"drawn": True}}, {"form": {}}
+        self.assertTrue(resizes({"op": "storeys", "part": 2, "delta": -1}, drawn))
+        self.assertFalse(resizes({"op": "window_style", "part": 0}, drawn))
+        self.assertFalse(resizes({"op": "storeys", "part": 2, "delta": -1}, plain))
+
+    def test_a_classical_tower_has_a_base_a_shaft_and_a_crown(self):
+        from blueprint import grand
+        ys = [5 * k + 1 for k in range(20)]
+        bp = load({"masses": [{"id": "p0", "x": 0, "z": 0, "w": 24, "d": 24, "y": 0, "walls": 100, "storey_h": 5, "roof": {"type": "flat"}}],
+                   "openings": [{"kind": "window", "mass": "p0", "side": "south", "u": u, "y": y, "w": 2, "h": 3} for y in ys for u in (3, 9, 15)],
+                   "materials": {"wall": "calcite"}, "features": [], "meta": {"style": "beaux_arts", "kind": "office"}})
+        got = load(grand.finish(bp, None, 0.0, (66, 0, 9)))
+        tall = [o for o in got["openings"] if o["kind"] == "window" and o["h"] > 5]
+        self.assertEqual((len(tall), {o["style"] for o in tall}), (3, {"arched"}))
+        self.assertGreaterEqual(sum(f["kind"] == "relief" for f in got["features"]), 8)
+        self.assertEqual(got["materials"]["wall"], "mushroom_stem")
+        b = build(got)
+        self.assertEqual(b["dims"][0], 24 + 6)                              # its cornice stands three blocks out
+
+    def test_gables_as_low_as_a_temples(self):
+        rise = lambda p: top(build(load(house(pitch=p, ridge="z")))) - 4      # noqa: E731
+        self.assertTrue(rise(0.25) <= rise(1 / 3) <= rise(0.5))
+        with self.assertRaises(BlueprintError):
+            load(house(pitch=0.37))
+
+    def test_columns_are_round_and_the_same_all_round(self):
+        from blueprint.monument import arch_rows, shaft
+        self.assertEqual([len(shaft(n)) for n in (1, 2, 3, 4)], [1, 4, 5, 12])
+        for n in (3, 4):
+            self.assertEqual(set(shaft(n)), {(b, n - 1 - a) for a, b in shaft(n)})
+        self.assertEqual(sorted(arch_rows(9)), arch_rows(9))
+        self.assertLess(2 * max(arch_rows(9)), 9)
+
+
+class Stages(unittest.TestCase):
+    """Towers built from their outline (`stages`)."""
+
+    @staticmethod
+    def photo(rows, colour=(205, 170, 120)):
+        """A tower on a blue sky: (height in pixels, half width) from its top down."""
+        rgb, mask, y = np.full((520, 200, 3), (60, 110, 200), np.uint8), np.zeros((520, 200), bool), 10
+        for h, a, b in rows:
+            for k in range(h):
+                half = int(round(a + (b - a) * k / h))
+                mask[y, 100 - half:100 + half + 1] = True
+                y += 1
+        rgb[mask] = colour
+        return rgb, mask, [0.35, 0.1, 0.65, y / 520]
+
+    def test_a_clock_towers_stages(self):
+        from blueprint import stages
+        rgb, mask, wall = self.photo([(90, 1, 18), (40, 18, 18), (40, 20, 34), (90, 34, 34), (230, 28, 28)])
+        got = stages.read(rgb, mask, None, wall)
+        self.assertAlmostEqual(got["slim"], 490 / 57, 0)
+        wide = [round((s["wide"][0] + s["wide"][1]) / 2, 1) for s in got["stages"] if s["to"] - s["from"] > 0.05]
+        self.assertEqual(wide[:2], [1.0, 1.2])                              # the shaft, and the wider stage over it
+        self.assertLess(got["stages"][-1]["wide"][1], 0.2)
+        got["clock"] = {"at": 0.55, "r": 0.4, "gilt": False, "panel": [60, 2, 20]}
+        self.assertTrue(stages.staged(got, "clock_tower"))
+        self.assertFalse(stages.staged(got, "lighthouse"))
+        bp = load(stages.compose({"stages": got, "wall": {"material": "stone", "colour": "tan"}, "parts": []}, "gothic", "clock_tower", None))
+        self.assertTrue(any(f["kind"] == "clock" for f in bp["features"]))
+        b = build(bp)
+        self.assertGreater(b["dims"][1], 4 * b["dims"][0])
+
+    def test_wings_that_end_one_after_another(self):
+        from blueprint import stages
+        side = lambda *hs: [[0.0, 0.8], *([h, 0.8 - 0.1 * (k + 1)] for k, h in enumerate(hs))]      # noqa: E731
+        got = {"slim": 6.0, "left": side(0.1, 0.3, 0.5, 0.7), "right": side(0.2, 0.4, 0.6, 0.8), "belts": [0.25],
+               "stages": [{"from": 0.0, "to": 0.9, "wide": [1.0, 0.4], "lab": [60, -1, -8], "glint": [70, 0, -5], "shade": [45, -1, -12], "dark": None},
+                          {"from": 0.9, "to": 1.0, "wide": [0.1, 0.0], "lab": [70, 0, 0], "glint": [70, 0, 0], "shade": [60, 0, 0], "dark": None}]}
+        self.assertTrue(stages.winged(got))
+        self.assertFalse(stages.winged(dict(got, right=got["left"])))       # both sides at once: a stepped tower
+        form = {"stages": got, "wall": {"material": "glass", "colour": "blue"}, "parts": []}
+        bp = stages.compose(form, "modern", "skyscraper", None)
+        b = build(load(bp))
+        from blueprint.edits import check_parts
+        from blueprint.refine import evaluate_bp
+        res = evaluate_bp(bp, {"camera": {"yaw": 0.0, "eye": 0.2, "dist": 6.0, "tilt": 0.0}, "size": 128, "photo_facts": None})
+        self.assertEqual(len(check_parts(res["bp"], {"form": form, "style": "modern", "kind": "skyscraper", "adjust": {}})[0]), 1)
+        solid = b["shape"] > 0
+        width = lambda y: int(solid[:, y].any(1).sum())      # noqa: E731
+        self.assertTrue(width(5) > width(b["dims"][1] // 2) > width(int(0.85 * b["dims"][1])))
+
+
+class Podium(unittest.TestCase):
+    """The wide base a tower stands on (`podium`)."""
+
+    @staticmethod
+    def photo(terraces, beside=(), clip=8):
+        """A tower 40 wide and 400 high on terraces [(reach, height), ...], its cut-out no wider than `clip` past its shaft, with
+        other things of its class beside it [(x0, x1, height), ...]."""
+        rgb, own = np.full((480, 400, 3), (90, 150, 230), np.uint8), np.zeros((480, 400), bool)
+        own[50:450, 180:220] = True
+        for r, h in terraces:
+            own[450 - h:450, 180 - r:220 + r] = True
+        mask = own.copy()
+        mask[:, :180 - clip] = mask[:, 220 + clip:] = False
+        for x0, x1, h in beside:
+            own[450 - h:450, x0:x1] = True
+        rgb[own] = (120, 120, 125)
+        rgb[450:] = (80, 120, 60)
+        labels = np.where(own, 48, 2).astype(np.uint8)
+        labels[450:] = 9
+        return rgb, mask, labels, [0.44, 0.1, 0.56, 450 / 480]
+
+    def test_terraces_are_read_from_the_widest_up(self):
+        from blueprint import podium
+        got = podium.read(*self.photo([(40, 12), (18, 24)]))
+        self.assertEqual(len(got["tiers"]), 2)
+        for (r, h), (a, b) in zip(got["tiers"], [(40, 12), (18, 24)]):
+            self.assertAlmostEqual(r, a, delta=2)
+            self.assertAlmostEqual(h, b, delta=2)
+        self.assertEqual(got["shaft"], [180, 220])
+
+    def test_what_is_no_base(self):
+        from blueprint import podium
+        for name, args in {"none": ([],), "a building on one side": ([], [(222, 262, 20)]), "a street": ([(180, 16)],),
+                           "higher buildings on both sides": ([], [(140, 178, 200), (222, 262, 180)]),
+                           "far wider on one side": ([(6, 14)], [(226, 290, 14)])}.items():
+            self.assertIsNone(podium.read(*self.photo(*args)), name)
+        got = podium.read(*self.photo([(30, 14)], [(100, 150, 60), (250, 300, 60)]))      # the next buildings rise again
+        self.assertAlmostEqual(got["tiers"][0][0], 30, delta=3)
+
+    def test_only_towers_and_only_a_sure_one(self):
+        from blueprint import podium
+        rgb, mask, labels, wall = self.photo([(40, 12), (18, 24)])
+        block = [{"wall": wall}]
+        got = podium.find("skyscraper", block, rgb, mask, labels, [[185, 440, 215, 446], [10, 10, 20, 20]])
+        self.assertEqual(got["entrance"]["box"], [185, 440, 215, 450])
+        self.assertIsNone(podium.find("windmill", block, rgb, mask, labels, []))
+        self.assertIsNone(podium.find("skyscraper", block * 2, rgb, mask, labels, []))
+        self.assertIsNone(podium.sure({"base": dict(got, **{"is": "others"})}))
+        self.assertIsNone(podium.sure({"base": dict(got, **{"is": None})}))
+        self.assertIsNone(podium.sure({}))
+        self.assertTrue(podium.sure({"base": dict(got, **{"is": "base"})}))
+        self.assertEqual(podium.widened({"frame": [170, 50, 230, 448]}, got), {"frame": [140, 50, 260, 450], "frame_first": [170, 50, 230, 448]})
+
+    def test_a_drum_by_its_light(self):
+        from blueprint import podium
+        x = np.linspace(-1, 1, 48)
+        self.assertTrue(podium.shaded(np.tile(80 - 45 * x ** 2, (20, 1))))
+        for light in (np.full(48, 60.0), 60 + 30 * x, 60 - 8 * x ** 2, np.where(np.abs(x) < 0.3, 80.0, 20.0)):
+            self.assertFalse(podium.shaded(np.tile(light, (20, 1))))
+
+    BASE = {"tiers": [[40, 30], [18, 48]], "box": [60, 470, 240, 518], "shaft": [100, 200], "top": 18, "of": 48, "lab": [62, 2, 12], "is": "base",
+            "entrance": {"box": [135, 490, 165, 518], "lab": [70, 1, 8], "is": "round"}}
+
+    def test_every_kind_of_tower_stands_on_it(self):
+        from blueprint.compose import compose
+        for shape, wall, more in (("box", "stone", {}), ("round", "concrete", {}), ("box", "glass", {"tiers": [18, 8, 4]}), ("octagonal", "brick", {})):
+            form = {"parts": [{"part": "main", "storeys": 30, "roof": "flat", "shape": shape}], "wall": {"material": wall}, "podium": self.BASE, **more}
+            bp = load(compose(form, "modern", "skyscraper"))
+            ms, b = {m["id"]: m for m in bp["masses"]}, build(bp)
+            self.assertEqual(b["warnings"], [], shape)
+            self.assertTrue(ms["podium"]["w"] > ms["podium1"]["w"] > ms["p0"]["w"])
+            self.assertLess(ms["podium"]["walls"], ms["podium1"]["walls"])
+            doors = [o for o in bp["openings"] if o["kind"] == "door"]
+            self.assertEqual([o["mass"] for o in doors], ["entrance"])
+            low = [o for o in bp["openings"] if o["mass"] == "p0" and o["y"] <= ms["podium1"]["walls"]]
+            self.assertEqual(low, [])                                        # no windows inside its base
+            self.assertEqual(ms["entrance"]["shape"], "round")
+            solid = b["shape"] > 0
+            width = lambda y: int(solid[:, y].any(1).sum())      # noqa: E731,B023
+            self.assertTrue(width(3) > width(ms["podium"]["walls"] + 2) > width(ms["podium1"]["walls"] + 5))
+
+    def test_wings_stand_on_it_and_a_plain_entrance(self):
+        from blueprint import podium
+        main = {"id": "p0", "x": 0, "z": 0, "w": 21, "d": 20, "walls": 90, "shape": "tripod", "arm": 3, "setbacks": [[0, [11.0, 10.0, 11.0], 3], [40, [7.0, 7.0, 7.0], 3]],
+                "storey_h": 3, "floors": [0], "corner_trim": False, "roof": {"type": "flat", "overhang": 0, "parapet": 0}}
+        bp = {"materials": {"wall": "gray_stained_glass"}, "masses": [main], "openings": [], "features": []}
+        podium.put_under(bp, main, dict(self.BASE, entrance={"box": [135, 490, 165, 518], "is": "none"}), 0.2, 0.2, "gray_stained_glass", ["stone"], 3)
+        self.assertEqual([m["id"] for m in bp["masses"]], ["p0", "podium", "podium1"])
+        self.assertEqual([(o["mass"], o["kind"]) for o in bp["openings"]], [("podium", "door")])
+        from blueprint.build import footprint, wings_middle
+        bp = load(bp)
+        self.assertTrue(np.allclose(wings_middle(bp["masses"][0]), wings_middle(bp["masses"][1])))
+        self.assertLess(footprint(bp["masses"][0]), footprint(bp["masses"][1]))      # it reaches out on every side
+        self.assertEqual(build(bp)["warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -74,6 +74,8 @@ PORTICO_STYLES = ("neoclassical", "beaux_arts", "colonial", "renaissance", "baro
 PLANS = {"round": "round", "octagonal": "octagon", "octagon": "octagon", "wedge": "wedge"}      # a part's shape -> its mass's
 MODERN_STYLES = ("modern", "brutalist", "international", "futuristic")
 BIG = 150                    # blocks: the longest side of a build at the adaptive scale
+PLANNED_STOREY = 8           # blocks a storey of a building with a measured plan is high: room for its garage door and porch
+GRAND = 190                  # ... of one with a grand front, whose columns need the room
 SLENDER = 1.5                # times as high as wide: from here a cut-out's own proportions are the least a building has
 TALL = 256                   # blocks: what a world has above the ground it is usually built on
 # kinds a photo shows end-on (their long side runs away from the camera)
@@ -179,6 +181,10 @@ def palette(form: dict, style: str, overrides: dict | None = None, colours: dict
     base = form.get("base") if isinstance(form.get("base"), dict) else {}
     if str(base.get("material", "")).lower() in BASES:
         mats["wall_base"] = BASES[str(base["material"]).lower()]
+        low = next((p["lower_wall"] for p in form.get("parts") or [] if isinstance(p, dict) and isinstance(p.get("lower_wall"), dict)
+                    and p["lower_wall"].get("material") == base["material"] and p["lower_wall"].get("colour")), None)
+        if low and not base.get("colour"):             # the base's stone goes on up the ground floor of a part: its colour
+            mats["wall_base"] = _wall_block(low, None, mats["wall_base"])
     if form.get("trim_colour"):
         mats["trim"] = match(TRIMS, form.get("trim_colour"), None, mats["trim"])
     if form.get("roof_colour"):
@@ -259,6 +265,9 @@ def compose(form: dict, style=None, kind=None, measure: dict | None = None, bloc
     `colours` are the photo's own (`segment.part_colours`: {"wall", "roof", "parts": {part number:
     {"wall", "roof"}}} in L*a*b*). A building that would stand higher than TALL is built with fewer
     storeys, its proportions kept: a storey needs 4 blocks, whatever the scale."""
+    if isinstance(form, dict) and isinstance(form.get("stages"), dict):       # a tower as its outline shows it
+        from .stages import compose as from_stages
+        return from_stages(form, style_of(style), kind_of(kind), colours)
     most = 80
     for _ in range(4):
         bp = _compose(form, style, kind, measure, blocks_per_m, site, adjust, colours, most)
@@ -337,6 +346,13 @@ def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float 
         # else the photo cannot give the height (a view up a tower); a pagoda's storeys are tall
         if 2.4 <= implied <= (14.0 if main_roof == "pagoda" else 8.5):
             storey_m, height_used = implied, True
+    tall_front = isinstance(form.get("grand"), dict) and 0.15 * _f(parts[main_i].get("width_m")) < _f(parts[main_i].get("eave_m"))
+    if tall_front:                                     # a grand front is as high for its width as it was outlined
+        storey_m, height_used = _f(parts[main_i]["eave_m"]) / storeys[main_i] * width_m / max(read_w, 1e-6), True
+    if form.get("planned") and not row:                # its blocks' sizes and steps are the measured ones (`plan3d`)
+        width_m, storey_m, height_used, slender = read_w, _f(parts[main_i]["eave_m"]) / storeys[main_i], True, 0.0
+        depth_m = _f(parts[main_i].get("depth_m")) or depth_m
+        blocks_per_m = blocks_per_m or min(PLANNED_STOREY / storey_m, BIG / max(width_m, depth_m))
     fewer = min(1.0, most / top_storeys)
     if fewer < 1.0:                                    # as high in metres, in fewer and taller storeys
         storeys = [max(1, round(n * fewer)) for n in storeys]
@@ -369,12 +385,12 @@ def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float 
     depth_m *= _f(scale.get("depth"), 1.0) or 1.0
     storey_m *= _f(scale.get("height"), 1.0) or 1.0
     total_h_m = storey_m * top_storeys
-    bpm = blocks_per_m or min(2.0, BIG / max(width_m, depth_m, total_h_m * 1.25, 1.0))
+    bpm = blocks_per_m or min(2.0, (GRAND if tall_front else BIG) / max(width_m, depth_m, total_h_m * 1.25, 1.0))
     if storey_m * bpm < 4:                             # a storey needs 4 blocks: scale up, keeping proportions
         bpm = 4.0 / storey_m
     # storeys taller than a build's should be make the whole building smaller, not its walls lower: its
     # height over its width is the photo's (tall storeys: a church's nave, a hall)
-    cap = 12 if kd["storey_m"] >= 4.5 and not row else 8
+    cap = 48 if tall_front else 12 if kd["storey_m"] >= 4.5 and not row else 8
     if not blocks_per_m and storey_m * bpm > cap:
         least = max(9.0, 5.0 * len(parts), 2.5 * across if top_storeys < 12 else 0.0)     # room for its parts and windows
         bpm = max(cap / storey_m, min(bpm, least / max(width_m, 1e-6)))
@@ -603,7 +619,8 @@ def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float 
         if shape == "wedge":
             mass["prow"] = max(3, round(0.15 * w)) | 1
         if own_base:
-            mass["materials"] = {"wall_base": BASES[base_p]}
+            same = str((form.get("base") if isinstance(form.get("base"), dict) else {}).get("material") or "").lower() == base_p
+            mass["materials"] = {"wall_base": mats0["wall_base"] if same else BASES[base_p]}
         if _wall_material(form if not isinstance(p.get("wall"), dict) else p) not in CORNER_BOARDS:
             mass["corner_trim"] = False
         if not row or len(own_houses) == len(parts):       # a row's houses each their own, where they were read
@@ -631,6 +648,30 @@ def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float 
             continue
         host["x"], host["w"] = min(host["x"], mass["x"]), host["w"] + mass["w"]
         mass["z"] = host["z"] + host["d"] - max(2, mass["d"] // 2) - mass["d"]
+    # --- a lower block standing before a part, under a roof of its own (a garage before the house) ---
+    for r, mass in zip(rows, list(masses)):
+        q = r["p"].get("ahead") if isinstance(r["p"].get("ahead"), dict) and not row and mass["shape"] == "box" else None
+        if not q:
+            continue
+        ax = mass["x"] + max(0, round(_f(q.get("from")) * mass["w"]))
+        aw = min(mass["x"] + mass["w"], mass["x"] + round(_f(q.get("to"), 1.0) * mass["w"])) - ax
+        need = (garage_w + 2) if r["garages"][0] else 5
+        if aw < need:                                  # room for its door
+            ax, aw = max(mass["x"], min(ax, mass["x"] + mass["w"] - need)), min(mass["w"], need)
+        out = max(3, round(_f(q.get("forward_m"), 2.0) * bpm))
+        into = min(mass["d"] // 2, max(3, out // 2))
+        high = max(storey_h, min(mass["walls"] - 3, round(_f(q.get("eave_m"), 2.8) * bpm)))
+        if mass["walls"] - high < 3:
+            continue
+        masses.append({"id": f"{mass['id']}ahead", "x": ax, "z": mass["z"] + mass["d"] - into, "w": aw, "d": out + into, "y": mass["y"], "walls": high,
+                       "storey_h": storey_h, "floors": [0], "plinth": mass["plinth"], "decor": [], "corner_trim": mass.get("corner_trim", True),
+                       "materials": dict(mass.get("materials") or {}),
+                       "roof": {"type": q.get("roof") or "hip", "ridge": "z" if q.get("roof") == "gable" else "x", "pitch": 0.5,
+                                "overhang": mass["roof"].get("overhang", 1)}})
+        if r["garages"][0]:                            # the garage door is in it
+            n_g, r["garages"] = min(r["garages"][0], max(1, (aw - 1) // (garage_w + 1))), (0, r["garages"][1])
+            for u in _spread(n_g, garage_w, aw, f"part {r['i'] + 1}: garage doors before it", conflicts):
+                openings.append({"mass": masses[-1]["id"], "side": "south", "kind": "garage", "u": u, "y": 0, "w": garage_w, "h": max(3, high - 2)})
     # --- cross gables: a gable rising from a part's eave over part of its front --------------------
     for r, mass in zip(rows, list(masses)):
         if r["cross_at"] and mass["roof"]["type"] in ("gable", "hip") and mass["roof"].get("ridge") == "x":
@@ -656,8 +697,10 @@ def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float 
     # --- podium: a tall building's wider base ----------------------------------------------------
     profile = form.get("profile") if isinstance(form.get("profile"), dict) and not pagoda and not row else {}
     wedge = masses[main_i].get("shape") == "wedge"
-    pod = form.get("podium") if isinstance(form.get("podium"), dict) and not profile and not wedge else {}
-    n_pod = _int(pod.get("storeys"), 0, 0, 12) if kind in TALL_KINDS and not pagoda else 0
+    pod = form.get("podium") if isinstance(form.get("podium"), dict) and not wedge else {}
+    if profile and not pod.get("tiers"):               # (its outline has the base a reading only counts)
+        pod = {}
+    n_pod = _int(pod.get("storeys"), 0, 0, 12) if kind in TALL_KINDS and not pagoda and not pod.get("tiers") else 0
     if 0 < n_pod < storeys[main_i] and not row:
         _podium(masses, main_i, rows[main_i], n_pod, storey_h, openings)
     # --- tiers (setbacks) on the main part -------------------------------------------------------
@@ -1062,12 +1105,21 @@ def _compose(form: dict, style, kind, measure: dict | None, blocks_per_m: float 
             if o["mass"] in curved:                         # a sill round a curve breaks into teeth
                 o["sill"] = False
     openings = clear_of_clocks(_fit_openings(openings, masses, conflicts), features, masses)
+    if pod.get("tiers") and kind in TALL_KINDS and not pagoda and not row:
+        from .podium import put_under
+        base, (x0, x1) = masses[main_i], pod["shaft"]
+        high = max(m["y"] + m["walls"] for m in [base, *tier_masses]) - base["y"]
+        put_under({"masses": masses, "openings": openings, "features": features}, base, pod, base["w"] / (x1 - x0), high / (pod["box"][3] - pod["top"]),
+                  mats0["wall"], WALLS.get(_wall_material(form), WALLS["stone"]), storey_h)
     bp = {"format": "blueprint-1", "name": f"{style} {kind}", "materials": mats0, "masses": masses,
           "openings": openings, "features": features,
           "meta": {"style": style, "kind": kind, "blocks_per_m": round(bpm, 3), "storey_h": storey_h,
                    "size_m": [round(width_m, 1), round(depth_m, 1), round(total_h_m, 1)], "measured": bool(measure),
                    "measured_height_used": height_used, "window_frame": frame, "parts": len(rows), "row": row,
                    "form_version": 3 if any("eave_m" in p or "width_m" in p for p in parts) else 2,
+                   **({"front_slope": round(math.tan(math.radians(_f(parts[main_i].get("pitch_deg")))), 3),
+                       "below": {f"p{i}": round(_f(p.get("below_m")) * bpm_v) for i, p in enumerate(parts) if i != main_i}}
+                      if form.get("grand") and form.get("drawn") else {}),
                    "conflicts": conflicts, "adjust": copy.deepcopy(adjust) if adjust else None}}
     if site:
         xs = [mm["x"] for mm in masses] + [mm["x"] + mm["w"] for mm in masses]

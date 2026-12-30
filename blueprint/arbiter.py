@@ -8,6 +8,7 @@ twice or more with the choices the other way round, and only a clear answer chan
 - which way a block's roof runs, where the roof questions and the outlines differ (`WAY`);
 - whether an outlined block is one, or only the side wall of the block next to it (`SIDE`);
 - whether a porch stands where one reading has it and another has none (`PORCH`);
+- whether what reaches out past the foot of a tower is its base or other buildings, and what stands before it (`BASE`, `HALL`);
 - whether each outlined chimney and dormer is one (`ROOFTOP`, `THING`): asked to outline a list of
   things, the model finds one of each, a gable's window for a dormer and a spire for a chimney.
 
@@ -63,6 +64,19 @@ Reply with JSON only: {"answer": "WORDS"}"""
 PLANS = (("box", "a rectangle or several rectangles: its walls meet at right angles, also where the photo looks at a corner"),
          ("wedge", "a wedge, like a slice of cake or an iron: its two long walls run together into one narrow end, far sharper than a right angle"),
          ("round", "a circle, an oval or another curve"), ("other", "something else, or it cannot be told"))
+BASE = """The red box marks the foot of the tall building in this photo, with what stands to the left and to the right of the tower. What is it?
+LIST
+Reply with JSON only: {"answer": "WORDS"}"""
+BASES = (("base", "the tower's own lowest floors, wider than the tower: terraces or a podium that it rises out of"),
+         ("others", "separate buildings beside, behind or in front of the tower, which is no wider at its foot"),
+         ("ground", "no floors of a building: trees, walls, steps or open ground"))
+HALL = """What is inside the red box, at the foot of the tower?
+LIST
+Reply with JSON only: {"answer": "WORDS"}"""
+HALLS = (("round", "an entrance hall or pavilion that stands out, with a round, curved wall like a drum: it gets darker or its lines closer towards "
+                   "both sides"),
+         ("straight", "an entrance hall or pavilion that stands out, with straight, flat walls: evenly light, with lines evenly apart"),
+         ("roof", "only a flat roof or a canopy over the doors"), ("none", "nothing stands out there: a plain part of the wall, trees or ground"))
 MOST = 10                # outlined chimneys and dormers looked at per photo
 
 
@@ -191,9 +205,24 @@ def standing(things: list, kind: str, count: int) -> list:
     return said if len(sure) < len(said) <= count + (count > 1) else sure
 
 
-def settle(vlm, photo, facts: dict, read: dict, blocks: list, porches: list, items: list) -> dict:
+def base_of(vlm, photo, base: dict, full=None) -> dict:
+    """A tower's base as the pixels have it (`podium.find`), looked at close up: with "votes" and what they say ("is"), and the same
+    for the "entrance" outlined before it. `full`: the photo in its full size, for what is only a few pixels wide in `photo`."""
+    votes = _pick(vlm, _close(_boxed(photo, base["box"]), base["box"], 0.3, 1.5, 0.3), BASE, BASES)
+    out = dict(base, votes=votes, **{"is": verdict(votes)})
+    if out["is"] == "base" and base.get("entrance"):
+        full = full or photo
+        box = [v * full.width / photo.width for v in base["entrance"]["box"]]
+        votes = _pick(vlm, _close(_boxed(full, box), box, 0.6, 0.8, 0.3), HALL, HALLS)
+        says = verdict(votes)
+        out["entrance"] = dict(base["entrance"], votes=votes, **{"is": "round" if says == "straight" and base["entrance"].get("shaded") else says})
+    return out
+
+
+def settle(vlm, photo, facts: dict, read: dict, blocks: list, porches: list, items: list, base: dict | None = None, full=None) -> dict:
     """Every disagreement about a photo, asked: {"side": {...} | None, "ways": [...], "porches": [...]}, each with its
-    "votes" and what they say. `blocks`, `porches` and `items` are the settled outlines (`massing`, `porches`, `front.framed`)."""
+    "votes" and what they say. `blocks`, `porches` and `items` are the settled outlines (`massing`, `porches`, `front.framed`),
+    `base` what the pixels have of a tower's base (`podium.find`), `full` the photo in its full size."""
     from .massing import source_of
     from .vision import part_words
     parts = [p for p in (read.get("form") or {}).get("parts") or [] if isinstance(p, dict)]
@@ -220,6 +249,8 @@ def settle(vlm, photo, facts: dict, read: dict, blocks: list, porches: list, ite
         votes = _pick(vlm, _close(_boxed(photo, box), box), PORCH, PORCHES)
         says = verdict(votes)
         out["porches"].append(dict(p, votes=votes, **{"is": None if says is None and "porch" in votes else says == "porch"}))
+    if base:
+        out["base"] = base_of(vlm, photo, base, full)
     out["rooftop"] = rooftop(vlm, photo, facts["frame"], items)
     if may_be_wedge(parts) and 0.005 < x0 / photo.width and x1 / photo.width < 0.995:
         # (walls that run out of the photo only seem to run together)

@@ -89,7 +89,7 @@ def _jet(m: dict, side: str, j) -> int:
 
 def _stands_out(m: dict) -> bool:
     """Whether the walls stand in different places on different rows (a jettied or tapered mass)."""
-    return bool(int(m.get("taper", 0)) or (int(m.get("jetty", 0)) and m.get("shape", "box") == "box"))
+    return bool(int(m.get("taper", 0)) or m.get("setbacks") or (int(m.get("jetty", 0)) and m.get("shape", "box") == "box"))
 
 
 def _top(m: dict) -> dict:
@@ -102,6 +102,9 @@ def _row(m: dict, j) -> dict:
     """The mass as wide and deep as its row `j` is (jettied and tapered ones change on the way up)."""
     if j is None or not _stands_out(m):
         return m
+    if m.get("setbacks"):
+        now = max((q for q in m["setbacks"] if q[0] <= max(0, j)), key=lambda q: q[0])
+        return dict(m, arms=tuple(now[1]), tube=now[2] if len(now) > 2 else None, setbacks=None)
     x0, x1, z0, z1 = mass_bounds(m)
     x0, x1 = x0 - _jet(m, "west", j), x1 + _jet(m, "east", j)
     z0, z1 = z0 - _jet(m, "north", j), z1 + _jet(m, "south", j)
@@ -113,11 +116,18 @@ def footprint(m: dict, j=None) -> set:
     it (bowed: a box whose front curves out, its corners `bow` blocks behind its middle; wedge: its full
     width at the back, `prow` blocks at the front); with a
     row `j`, a jettied or tapered mass's at that row."""
-    m = _row(m, j)
-    return set(_plan(*(m.get(k, v) for k, v in PLAN.items())))
+    return set(_plan(*_plan_of(_row(m, j))))
 
 
-PLAN = {"shape": "box", "x": 0, "z": 0, "w": 3, "d": 3, "bow": 0, "prow": 3}     # what a mass's plan depends on
+# what a mass's plan depends on
+PLAN = {"shape": "box", "x": 0, "z": 0, "w": 3, "d": 3, "bow": 0, "prow": 3, "arm": 0, "arms": None, "tube": None}
+
+
+def _plan_of(m: dict) -> tuple:
+    if m.get("setbacks") and not m.get("arms"):         # a tripod as it stands on the ground
+        low = m["setbacks"][0]
+        m = dict(m, arms=tuple(low[1]), tube=low[2] if len(low) > 2 else None)
+    return tuple(m.get(k, v) for k, v in PLAN.items())
 
 
 @lru_cache(maxsize=2048)
@@ -132,7 +142,8 @@ def _plan(*of) -> tuple:
         for z in range(z0, z1 + 1):
             u, v = abs(x - cx) / rx, abs(z - cz) / rz
             if shape == "box" or (shape == "round" and u * u + v * v <= 1.0) or (shape == "octagon" and u + v <= 1.45) \
-                    or (shape == "bowed" and z <= z1 - _bow(m, x)) or (shape == "wedge" and abs(x - cx) <= _half(m, z)):
+                    or (shape == "bowed" and z <= z1 - _bow(m, x)) or (shape == "wedge" and abs(x - cx) <= _half(m, z)) \
+                    or (shape == "tripod" and _in_wings(m, x - cx, z)):
                 cells.append((x, z))
     return tuple(cells)
 
@@ -145,6 +156,28 @@ def _outermost(side: str, *of) -> dict:
         at, reach = (x, z) if side in ("south", "north") else (z, x)
         out[at] = far(out.get(at, reach), reach)
     return out
+
+
+def wings_middle(m: dict) -> tuple:
+    """(x, z) of the core a tripod's wings meet in: as far behind its front as its longest wing reaches."""
+    a = m["arm"]
+    return m["x"] + (m["w"] - 1) / 2, m["z"] + m["d"] - 0.5 - ((m["w"] / 2 - a) / 0.866 + a)
+
+
+def _in_wings(m: dict, dx: float, z: int) -> bool:
+    """Whether a column stands in one of a tripod's three round-ended wings (to the front, the back right and the back
+    left), or in the round core they meet in."""
+    a = m["tube"] or m["arm"]
+    dz = z - wings_middle(m)[1]
+    for (ux, uz), reach in zip(((0.0, 1.0), (0.866, -0.5), (-0.866, -0.5)), m["arms"]):
+        along = max(0.0, reach - a)                    # round tubes side by side out to its end
+        while True:
+            if math.hypot(dx - along * ux, dz - along * uz) <= min(a, reach):
+                return True
+            if along <= 0:
+                break
+            along = max(0.0, along - 1.4 * a)
+    return math.hypot(dx, dz) <= min(1.2 * a, max(m["arms"]))
 
 
 def _half(m: dict, z: int) -> float:
@@ -186,7 +219,7 @@ def _along(m: dict, side: str, t: int, j=None):
         x, z = {"south": (x0 + t, z1), "north": (x1 - t, z0), "east": (x1, z1 - t), "west": (x0, z0 + t)}[side]
         off = _jet(m, side, j) - _set_back(m, side, t, j)
         return (x + OUT[side][0] * off, z + OUT[side][1] * off) if off else (x, z)
-    out = _outermost(side, *(_row(m, j).get(k, v) for k, v in PLAN.items()))
+    out = _outermost(side, *_plan_of(_row(m, j)))
     if side in ("south", "north"):
         x = x0 + t if side == "south" else x1 - t
         return (x, out[x]) if x in out else None
@@ -270,7 +303,7 @@ def _rings(m: dict) -> dict:
     """{row: (cells, perimeter)} of a jettied or tapered mass, each row's own."""
     out, seen = {}, {}
     for j in range(wall_rows(m)):
-        key = tuple(_jet(m, s, j) for s in ("south", "north", "east", "west"))
+        key = tuple(_jet(m, s, j) for s in ("south", "north", "east", "west")) + (_row(m, j).get("arms"),)
         if key not in seen:
             cells = footprint(m, j)
             seen[key] = (cells, perimeter(cells))
@@ -291,6 +324,14 @@ def _jetty_mass(cv: Canvas, m: dict, mats: dict) -> None:
             role = "wall_base" if j < base else "trim" if corner else "wall"
             cv.put((x, y0 + j, z), "full", mats[role] if role != "wall" else wall_block(m, mats, j), ("wall", mid),
                    label={"wall_base": "base", "trim": "trim", "wall": "wall"}[role])
+    if m.get("slope"):
+        for j in sorted(rings)[1:]:
+            for (x, z), sides in rings[j - 1][1].items():
+                if (x, z) not in rings[j][0]:
+                    cv.put((x, y0 + j, z), "stairs_" + BACK[sides[0]], mats["wall"], ("wall", mid), _empty)
+    if m.get("setbacks"):
+        from .monument import terrace_caps
+        terrace_caps(cv, rings, y0, mats["cap"] if shape_ok("full", mats["cap"]) else mats["trim"], mid)
     for f in m["floors"]:
         cells, edge = rings.get(f, rings[0])
         under = rings[f - 1][0] if f > 0 else cells
@@ -508,6 +549,9 @@ def _pieces_for(pitch: float, k: int, facing, e: int, x: int, z: int, kind: str,
     if pitch == 0.25:                                       # half a block every two: about 14 degrees
         y = e - 1 + k // 4
         return [((x, y, z), "slab_bottom" if k % 4 < 2 else "slab_top")], y
+    if pitch < 0.5:
+        half = int(2 * pitch * k + 1e-6)
+        return [((x, e - 1 + half // 2, z), "slab_bottom" if half % 2 == 0 else "slab_top")], e - 1 + half // 2
     if pitch == 0.75:                                       # three blocks every four: about 37 degrees
         return _three_quarter(k, facing, e, x, z)
     p = int(pitch)

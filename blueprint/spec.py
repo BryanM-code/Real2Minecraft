@@ -22,7 +22,9 @@ at the bottom are the base material (a number, or one per side); `lower_wall` {"
 `open` mass has posts instead of walls, every `bay` blocks, and with `rail` a railing between
 them on every floor. `shape` rounds it off (`SHAPES`; a `bowed` one's front curves out, its
 corners `bow` blocks behind its middle; a `wedge` runs from its full width at the back to
-`prow` blocks at its front), `taper` leans its walls in by that many blocks, and
+`prow` blocks at its front; a `tripod` has three round-ended wings, `arm` wide, that end at the
+heights its `setbacks` list), `taper` leans its walls in by that many blocks (with `slope` as a
+steep roof of stairs), and
 `jetty` steps its upper storeys out, and `recess` sets part of its ground floor's front back
 under the storey above, on posts. Its roof starts on the row above the walls: `ROOF_TYPES`,
 with `clip` (a gable's ends hipped over its top rows), `deck` (a hip cut flat below its peak),
@@ -39,7 +41,14 @@ an entrance). Features (`FEATURE_KINDS`, defaults in `FEATURE_DEFAULTS`): the wa
 (`WALL_FEATURES`) take a `side`, `u` and `w`; a clock a `side`; a turret a `corner`.
 A porch, a veranda and a balcony stand on `support` (posts, pillars, columns, arches, brackets or
 none; left out: thin posts under a porch, nothing under a balcony) at the `posts` they list (blocks
-from the wall's left end), behind a `rail` (fence, solid or none).
+from the wall's left end), behind a `rail` (fence, solid or none); a porch's roof may be a `gable`, on
+posts `thick` blocks across, and a bay `round`.
+
+Classical and ornamented buildings have parts of their own (`monument`): a `grand` portico (round
+columns in proportion, a beam and a pediment), an `arcade` of great arches, `grand` steps between side
+blocks, a `statue` (standing, seated or a lion), a `grand` clock, and what runs along or round a wall
+(side "all": all four): a `relief` (a band, a ledge, brackets, ribs), a `balustrade`, `pinnacles` and
+`lucarnes` (small windows standing out of a steep roof).
 
 Block names drop the "minecraft:" prefix; every role must be a block the vocabulary
 (mcvox-v3, 1.21.11) has in the shapes the role needs.
@@ -58,20 +67,24 @@ SIDES = ("south", "north", "east", "west")
 ROOF_TYPES = ("gable", "hip", "shed", "flat", "pyramid", "cross_gable", "mansard", "gambrel", "sawtooth",
               "spire", "cone", "dome", "pagoda", "barrel", "butterfly")
 DOME_PROFILES = ("round", "onion", "pointed")
+LOW_PITCHES = (1 / 3, 0.4)     # a classical gable's, between two of the others
 PITCHES = (0.25, 0.5, 0.75, 1.0, 2.0, 3.0)  # rise per block of run: 14, 27, 37, 45, 63, 72 degrees
-SHAPES = ("box", "round", "octagon", "bowed", "wedge")     # bowed: a box whose front curves out
-DECOR = ("half_timber", "quoins", "bands", "pilasters", "buttresses", "curtain", "vigas", "cornice")
+SHAPES = ("box", "round", "octagon", "bowed", "wedge", "tripod")     # bowed: a box whose front curves out; tripod: three wings
+DECOR = ("half_timber", "quoins", "bands", "pilasters", "buttresses", "curtain", "vigas", "cornice", "floor_lines")
 WINDOW_STYLES = ("rect", "arched", "lancet")
 OPENING_KINDS = ("window", "door", "garage", "panel", "arch", "round")
 FEATURE_KINDS = ("chimney", "skylight", "portico", "porch", "balcony", "dormer", "bay", "dome", "stack", "canopy",
                  "awning", "sails", "gallery", "lantern", "finial", "deck", "veranda", "steps", "clock", "turret",
-                 "tank", "fire_escape", "marquee", "bell_gable", "sign")
+                 "tank", "fire_escape", "marquee", "bell_gable", "sign", "arcade", "statue", "relief", "pinnacles", "lucarnes",
+                 "balustrade")
 TURRET_CORNERS = ("front_left", "front_right", "back_left", "back_right")
 # stepped: crow-stepped gable walls rising above the roof; curved: a bell-shaped edge
 GABLE_ENDS = ("plain", "stepped", "curved")
 # features attached to one wall of a mass: (mass, side, u along it, w wide)
 WALL_FEATURES = ("portico", "porch", "balcony", "bay", "awning", "deck", "veranda", "steps", "fire_escape", "marquee",
-                 "sign")
+                 "sign", "arcade", "statue")
+ALL_ROUND = ("relief", "clock", "balustrade", "lucarnes")                # on one wall, or with side "all" on all four
+FIGURES = ("standing", "seated", "lion")
 
 # role -> (default block, shapes the builder may draw it in)
 ROLES = {
@@ -110,8 +123,13 @@ MASS_DEFAULTS = {"y": 0, "storeys": 1, "storey_h": 5, "plinth": 0, "corner_trim"
                  "rail": False,            # an open mass's railing between its posts, on every floor
                  "lower_wall": None,       # {"rows", "block"}: the wall below that row in another block
                  "taper": 0,               # the walls stand this many blocks further in at their top than at their foot
+                 "slope": False,           # tapered walls are a steep roof: a stair on every step they take inwards
                  "bow": 0,                 # a bowed mass's corners stand this many blocks behind its middle
                  "prow": 3,                # a wedge's width at its front end
+                 "arm": 0,                 # half how wide each wing of a tripod is
+                 "setbacks": None,         # a tripod's: [[row, [front, right, left], half how wide they are], ...], how far its wings reach from there up
+                 "panes": [],              # a wall with floor lines: [[row, [blocks]], ...], the blocks its rows repeat from there up
+                 "belts": [],              # rows of a wall with floor lines that run round it as plain bands
                  "jetty": 0,               # each storey over the first stands out this many blocks further
                  "recess": None,           # {"u", "w", "d", "h", "posts"}: the front wall's lowest `h` rows set back
                                            # `d` blocks from `u` for `w`, posts at the front at those `u`s
@@ -135,12 +153,13 @@ OPENING_DEFAULTS = {
     "round": {"w": 3, "h": 3, "frame": True},
 }
 FEATURE_DEFAULTS = {"chimney": {"w": 2, "d": 2, "cap": True}, "skylight": {"w": 3, "h": 3, "frame": True},
-                    "portico": {"depth": 3, "columns": 0, "pediment": True, "height": 0, "lift": 0, "thick": 1},
+                    "portico": {"depth": 3, "columns": 0, "pediment": True, "height": 0, "lift": 0, "thick": 1, "grand": False,
+                                "back": 0, "carved": True, "pitch": 0.5},
                     "porch": {"depth": 3, "height": 4, "railing": True, "wrap": False, "wrap_side": "right",
-                              "deck": True, "posts": None, "support": None, "rail": "fence"},
+                              "deck": True, "posts": None, "support": None, "rail": "fence", "gable": False, "thick": 1},
                     "balcony": {"depth": 1, "y": 0, "posts": None, "support": None, "rail": "fence"},
                     "dormer": {"w": 3, "h": 2},
-                    "bay": {"depth": 1, "y": 1, "h": 3},
+                    "bay": {"depth": 1, "y": 1, "h": 3, "round": False},
                     "dome": {"squash": 1.0, "drum": 0, "lantern": False},
                     "stack": {"r": 1},
                     "canopy": {"posts": 6},
@@ -148,17 +167,25 @@ FEATURE_DEFAULTS = {"chimney": {"w": 2, "d": 2, "cap": True}, "skylight": {"w": 
                     "sails": {"length": 0},
                     "gallery": {},
                     "lantern": {"h": 3, "open": False, "cap": "", "shrink": -1, "w": 0, "on_roof": False},
-                    "finial": {"h": 0},
+                    "finial": {"h": 0, "rings": True, "solid": 0, "foot": 0, "material": None, "cross": False},
                     "deck": {"depth": 3, "y": 0, "stairs": "right", "rail": True},
                     "veranda": {"depth": 3, "levels": 2, "roof": "shed", "posts": None, "support": None, "rail": "fence"},
-                    "steps": {"top": 0, "rise": 1, "rail": False},
-                    "clock": {"r": 1, "j": -1, "t": -1},
+                    "steps": {"top": 0, "rise": 1, "rail": False, "grand": False, "tread": 1, "out": 0, "cheek": 0,
+                              "landing": 0},
+                    "clock": {"r": 1, "j": -1, "t": -1, "grand": False, "out": 0, "surround": None, "ring": None, "corner": None},
                     "turret": {"corner": "front_right", "r": 2, "start": -1, "top": 3, "cap": "cone"},
                     "tank": {"r": 3, "h": 4, "legs": 6, "y": -1},
                     "fire_escape": {"depth": 2},
                     "marquee": {"y": 3, "depth": 3, "h": 2},
                     "sign": {"y": 4, "h": 2},
-                    "bell_gable": {"w": 7, "h": 6, "bells": 2}}
+                    "bell_gable": {"w": 7, "h": 6, "bells": 2},
+                    "arcade": {"y": 1, "h": 9, "depth": 3, "arches": 3, "columns": "none", "thick": 2, "beam": 3, "beyond": 0},
+                    "statue": {"w": 1, "o": 2, "y": 0, "base": 2, "figure": "standing", "size": 1, "material": None},
+                    "lucarnes": {"y": 1, "n": 3, "w": 3, "h": 2, "material": None, "tip": None},
+                    "relief": {"u": 0, "w": 0, "y": 0, "h": 1, "out": 1, "every": 0, "times": 0, "rise": 0, "rows": 1,
+                               "shape": "full", "material": None},
+                    "balustrade": {"y": -1, "out": 0},
+                    "pinnacles": {"h": 6, "w": 1, "y": -1, "out": 0, "mid": False, "material": None, "tip": None}}
 
 
 class BlueprintError(ValueError):
@@ -261,7 +288,7 @@ def load(src) -> dict:
         roof.setdefault("ridge", "x" if m["w"] >= m["d"] else "z")
         if roof["type"] not in ROOF_TYPES:
             errors.append(f"{where}.roof.type: one of {ROOF_TYPES}, got {roof['type']!r}")
-        if float(roof["pitch"]) not in PITCHES:
+        if float(roof["pitch"]) not in PITCHES + LOW_PITCHES:
             errors.append(f"{where}.roof.pitch: one of {PITCHES}, got {roof['pitch']!r}")
         roof["pitch"] = float(roof["pitch"])
         if roof["ridge"] not in ("x", "z"):
@@ -282,6 +309,12 @@ def load(src) -> dict:
             errors.append(f"{where}.bow: 0 to {m['d'] - 3} blocks, got {m['bow']!r}")
         if m["shape"] == "wedge" and not (isinstance(m["prow"], int) and 1 <= m["prow"] <= m["w"] and roof["type"] == "flat"):
             errors.append(f"{where}: a wedge has a prow of 1 to {m['w']} blocks and a flat roof, got {m['prow']!r}, {roof['type']!r}")
+        if m["shape"] == "tripod":
+            steps = m["setbacks"]
+            if not (isinstance(m["arm"], int) and m["arm"] >= 2 and roof["type"] == "flat" and isinstance(steps, list) and steps
+                    and all(isinstance(q, (list, tuple)) and len(q) in (2, 3) and len(q[1]) == 3 for q in steps) and steps[0][0] == 0):
+                errors.append(f"{where}: a tripod has wings (arm: 2 or more blocks), setbacks from row 0 with three reaches each and "
+                              f"a flat roof")
         if roof["profile"] not in DOME_PROFILES:
             errors.append(f"{where}.roof.profile: one of {DOME_PROFILES}, got {roof['profile']!r}")
         if int(roof["clip"]) < 0 or int(roof["deck"]) < 0 or int(roof["gablet"]) < 0:
@@ -335,7 +368,7 @@ def load(src) -> dict:
             f.setdefault(k, v)
         need = {"chimney": ("x", "z", "top"), "stack": ("x", "z", "top"), "canopy": ("x0", "z0", "x1", "z1", "top"),
                 "skylight": ("u", "v"), "dormer": ("u",), "sails": (), "gallery": ("y",), "lantern": (), "dome": (),
-                "finial": (), "clock": (), "turret": (), "tank": (), "bell_gable": ()}
+                "finial": (), "clock": (), "turret": (), "tank": (), "bell_gable": (), "relief": (), "lucarnes": (), "pinnacles": (), "balustrade": ()}
         need.update({k: ("u", "w") for k in WALL_FEATURES})
         for k in need[kind]:
             if not isinstance(f.get(k), int):
@@ -348,10 +381,13 @@ def load(src) -> dict:
             errors.append(f"{where}.corner: one of {TURRET_CORNERS}, got {f['corner']!r}")
         if kind == "dome" and f.get("profile", "round") not in DOME_PROFILES:
             errors.append(f"{where}.profile: one of {DOME_PROFILES}, got {f.get('profile')!r}")
+        if kind == "statue" and f["figure"] not in FIGURES:
+            errors.append(f"{where}.figure: one of {FIGURES}, got {f['figure']!r}")
         m = by_id.get(f.get("mass"))
         if m is None:
             errors.append(f"{where}.mass: no mass {f.get('mass')!r}")
-        elif kind in ("skylight", "dormer", "sails", "clock", "bell_gable", *WALL_FEATURES) and f.get("side") not in SIDES:
+        elif kind in ("skylight", "dormer", "sails", "clock", "bell_gable", *WALL_FEATURES, *ALL_ROUND) and f.get("side") not in SIDES \
+                and not (kind in ALL_ROUND and f.get("side") == "all"):
             errors.append(f"{where}.side: one of {SIDES}, got {f.get('side')!r}")
     site = bp.setdefault("site", {})
     for k in ("ground", "boxes", "bushes", "trees"):

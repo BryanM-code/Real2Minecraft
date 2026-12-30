@@ -110,13 +110,17 @@ def _portico(bp: dict, m: dict, u0: int, u1: int, supports: int) -> None:
 
 
 def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None = None,
-        trim: str | None = None) -> list:
+        trim: str | None = None, plan: dict | None = None) -> list:
     """The outlined porches and balconies on a blueprint (changed in place), its typical ones taken off the
     walls they stand on; `b` its build, `has` what the yes-or-no questions say of the photo. A typical
     porch with neither an outline nor a yes goes. `spans`: the front walls of parts p0, p1, ... in the photo's frame,
-    when they are outlined: a porch then stands on the wall it is outlined on, whatever the camera says. Returns what was placed, in words."""
+    when they are outlined: a porch then stands on the wall it is outlined on, whatever the camera says. `plan` ({"fronts", "items"}): where walls and posts were measured in 3D (`plan3d.porch`). Returns what was
+    placed, in words."""
+    from . import plan3d
     land = lander(bp, b, cam)
     new, notes, used, one = [], [], [], {}
+    stood = plan3d.porch(bp, items, plan["items"], plan["fronts"]) if plan else []
+    outlined, items = items, [i for i in items if not any(i is p for p, _ in stood)]
     held_by = {tuple(i["box"]): i["supports"] for i in items}
     side_by = lambda a, q: a is not q and a["side"] == q["side"] == "south"      # noqa: E731
     spots = []
@@ -216,6 +220,8 @@ def put(bp: dict, b: dict, items: list, cam: dict, has: dict, spans: list | None
             m = by_id[new[k]["mass"]]
             new[k].pop("box", None)
             new[k]["height"] = int(max(3, min(wall_rows(m) - 1, round(level) - m["y"])))
+    items = outlined
+    new += [f for _, f in stood]
     ground, high = [f for f in new if f["kind"] != "balcony"], [f for f in new if f["kind"] == "balcony"]
     drop = set()
     if ground or has.get("porch") is False and has.get("veranda") is False and not items:
